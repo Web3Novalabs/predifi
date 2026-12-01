@@ -259,6 +259,9 @@ pub async fn count_pools(
     )
     .await?;
 
+    Ok(count.0)
+}
+
 fn basic_filter(
     category: Option<&str>,
     tags: Option<&[String]>,

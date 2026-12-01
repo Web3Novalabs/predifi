@@ -314,6 +314,31 @@ pub async fn run_worker(
     max_batch_size: usize,
     contract_id: Option<String>,
 ) {
+    run_worker_with_start_ledger(
+        rpc_url,
+        db,
+        event_bus,
+        redis,
+        timeout,
+        max_batch_size,
+        contract_id,
+        None,
+    )
+    .await;
+}
+
+/// Run the listener with an optional configured initial ledger.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_worker_with_start_ledger(
+    rpc_url: String,
+    db: PgPool,
+    event_bus: crate::ws::EventBus,
+    redis: RedisCache,
+    timeout: Duration,
+    max_batch_size: usize,
+    contract_id: Option<String>,
+    configured_start_ledger: Option<u64>,
+) {
     let contract_id = match contract_id.filter(|id| !id.trim().is_empty()) {
         Some(contract_id) => contract_id,
         None => {

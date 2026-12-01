@@ -120,6 +120,10 @@ pub struct Config {
     /// Read from `PREDIFI_CONTRACT_ID`. The listener is disabled when it is
     /// absent outside production.
     pub predifi_contract_id: Option<String>,
+    /// Optional initial ledger for the Stellar listener on a fresh database.
+    ///
+    /// Read from `PREDIFI_LISTENER_START_LEDGER`.
+    pub listener_start_ledger: Option<u64>,
     /// Optional Sentry DSN for error reporting. `None` disables Sentry.
     pub sentry_dsn: Option<String>,
     /// Redis connection URL (default `redis://localhost:6379`).
@@ -309,6 +313,7 @@ impl Config {
             .get("PREDIFI_CONTRACT_ID")
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
+        let listener_start_ledger = get_optional_u64(vars, "PREDIFI_LISTENER_START_LEDGER")?;
         let sentry_dsn = vars.get("PREDIFI_SENTRY_DSN").cloned();
         let redis_url = get_string(vars, "PREDIFI_REDIS_URL", DEFAULT_REDIS_URL);
         let redis_required = get_bool(vars, "PREDIFI_REDIS_REQUIRED", DEFAULT_REDIS_REQUIRED)?;
@@ -409,6 +414,7 @@ impl Config {
             referral_fee_bps,
             stellar_rpc_url,
             predifi_contract_id,
+            listener_start_ledger,
             sentry_dsn,
             redis_url,
             redis_required,
@@ -781,6 +787,7 @@ impl Config {
             referral_fee_bps: DEFAULT_REFERRAL_FEE_BPS,
             stellar_rpc_url: String::from(DEFAULT_STELLAR_RPC_URL),
             predifi_contract_id: None,
+            listener_start_ledger: None,
             sentry_dsn: None,
             redis_url: String::from(DEFAULT_REDIS_URL),
             redis_required: DEFAULT_REDIS_REQUIRED,
