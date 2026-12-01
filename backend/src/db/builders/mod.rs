@@ -14,7 +14,6 @@
 //! Each builder is opt-in and used by the repository functions that benefit from
 //! the abstraction. This keeps queries readable while eliminating boilerplate.
 
-use chrono::{DateTime, Utc};
 
 /// Pool state filter with validation and SQL rendering.
 ///

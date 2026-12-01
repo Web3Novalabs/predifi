@@ -239,7 +239,7 @@ pub struct SetLogLevelResponse {
 /// The new level is applied immediately and remains in effect until the next
 /// change or a process restart (which reverts to the configured default).
 pub async fn set_log_level(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Json(body): Json<SetLogLevelRequest>,
 ) -> axum::response::Response {
@@ -1743,6 +1743,26 @@ pub async fn list_tags_handler(State(state): State<AppState>) -> axum::response:
     }
 }
 
+/// `GET /api/v1/categories` — pool categories with active pool counts.
+pub async fn list_categories_handler(State(state): State<AppState>) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match crate::tags::list_category_counts(db).await {
+        Ok(categories) => ApiResponse::success(json!({ "categories": categories })).into_response(),
+        Err(e) => internal_error_response(e),
+    }
+}
+
 /// Request body for `PATCH /api/v1/pools/:id/tags`.
 #[derive(Debug, Deserialize)]
 pub struct UpdatePoolTagsRequest {
@@ -1878,7 +1898,20 @@ async fn apply_pool_labels(
             state.pool_cache.invalidate(pool_id);
             state.redis.invalidate_pools_cache().await;
             state.redis.invalidate_tags_cache().await;
-            ApiResponse::success(json!({ "pool_id": pool_id, "tags": body.tags })).into_response()
+            if legacy_response {
+                ApiResponse::success(json!({
+                    "pool_id": pool_id,
+                    "tags": tags.unwrap_or_default()
+                }))
+                .into_response()
+            } else {
+                ApiResponse::success(json!({
+                    "pool_id": pool_id,
+                    "category": category,
+                    "tags": tags
+                }))
+                .into_response()
+            }
         }
         Ok(false) => ApiResponse::<()>::error(
             StatusCode::NOT_FOUND,
