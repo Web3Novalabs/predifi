@@ -1,6 +1,4 @@
-//! OpenAPI / Swagger documentation.
-//!
-//! The Swagger UI is served at `/swagger-ui/`.
+
 
 use axum::{routing::get, Json, Router};
 use utoipa::{OpenApi, ToSchema};
@@ -22,7 +20,7 @@ pub struct PoolDoc {
     pub result: Option<String>,
 }
 
-/// OpenAPI schema for a pool in the list response.
+
 #[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
 pub struct PoolListingDoc {
     pub pool_id: i64,
