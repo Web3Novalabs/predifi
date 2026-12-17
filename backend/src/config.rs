@@ -28,6 +28,9 @@ const DEFAULT_REDIS_REQUIRED: bool = false;
 /// TTL (10s, see `crate::pool_cache::POOL_CACHE_TTL`) per
 /// `PoolCache::with_negative_ttl`'s contract.
 const DEFAULT_POOL_NEGATIVE_CACHE_TTL_SECS: u64 = 5;
+/// Positive-entry TTL of the pool cache (`crate::pool_cache::POOL_CACHE_TTL`);
+/// the negative TTL must stay strictly below it.
+const POOL_CACHE_POSITIVE_TTL_SECS: u64 = 10;
 const DEFAULT_SECRET_KEY: &str = "predifi-dev-secret-do-not-use-in-production-32";
 const DEFAULT_APP_ENV: &str = "development";
 const DEFAULT_INDEXER_MAX_BATCH_SIZE: usize = crate::constants::DEFAULT_INDEXER_MAX_BATCH_SIZE;
@@ -466,6 +469,14 @@ impl Config {
                 reason: String::from("must not be empty"),
             });
         }
+        // #2241: port 0 would bind an OS-chosen ephemeral port, which no
+        // client or load balancer can be pointed at.
+        if self.port == 0 {
+            return Err(ConfigError::InvalidValue {
+                key: "PREDIFI_APP_PORT",
+                reason: String::from("must be a non-zero TCP port (1-65535)"),
+            });
+        }
 
         // ── Database URL ─────────────────────────────────────────────────────
         validate_url_scheme(
@@ -509,6 +520,17 @@ impl Config {
             return Err(ConfigError::InvalidValue {
                 key: "PREDIFI_DB_MIN_CONNECTIONS",
                 reason: String::from("must be greater than zero"),
+            });
+        }
+        // #2241: also enforced here (not only in `from_map`) so configs built
+        // directly and re-validated in `run_server` fail fast too.
+        if self.db_min_connections > self.db_max_connections {
+            return Err(ConfigError::InvalidValue {
+                key: "PREDIFI_DB_MIN_CONNECTIONS",
+                reason: format!(
+                    "must be <= PREDIFI_DB_MAX_CONNECTIONS ({}), got {}",
+                    self.db_max_connections, self.db_min_connections
+                ),
             });
         }
         if self.db_acquire_timeout_secs == 0 {
@@ -662,6 +684,27 @@ impl Config {
             });
         }
 
+        // ── Pool negative cache (#2241) ──────────────────────────────────────
+        // Negative entries must expire before positive ones (10s), otherwise a
+        // newly created pool stays "not found" longer than a stale hit lives.
+        if self.pool_negative_cache_ttl_secs >= POOL_CACHE_POSITIVE_TTL_SECS {
+            return Err(ConfigError::InvalidValue {
+                key: "PREDIFI_POOL_NEGATIVE_CACHE_TTL_SECS",
+                reason: format!(
+                    "must be < the positive pool cache TTL ({}s), got {}",
+                    POOL_CACHE_POSITIVE_TTL_SECS, self.pool_negative_cache_ttl_secs
+                ),
+            });
+        }
+
+        // ── Sentry DSN (#2241) ───────────────────────────────────────────────
+        // A malformed DSN would otherwise only surface as silently-dropped
+        // error reports after startup.
+        if let Some(dsn) = &self.sentry_dsn {
+            validate_url_scheme(dsn, "PREDIFI_SENTRY_DSN", &["https://", "http://"])?;
+            validate_url_has_host(dsn, "PREDIFI_SENTRY_DSN")?;
+        }
+
         // ── Indexer ──────────────────────────────────────────────────────────
         if self.indexer_max_batch_size == 0 {
             return Err(ConfigError::InvalidValue {
@@ -738,6 +781,7 @@ impl Config {
                     reason: String::from("must be an https:// URL (http:// only outside production)"),
                 });
             }
+            validate_url_has_host(url, "PREDIFI_PUSH_GATEWAY_URL")?;
         }
 
         Ok(())
@@ -2651,6 +2695,83 @@ mod tests {
                 key: "PREDIFI_CONTRACT_ID",
                 ..
             }
+        ));
+    }
+
+    // ── Startup validation additions (#2241) ──────────────────────────────────
+
+    fn assert_invalid(config: Config, expected: &'static str) {
+        match config.validate() {
+            Err(ConfigError::InvalidValue { key, .. }) => assert_eq!(key, expected),
+            other => panic!("expected InvalidValue for {expected}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_zero_port() {
+        assert_invalid(Config { port: 0, ..Config::default_for_test() }, "PREDIFI_APP_PORT");
+    }
+
+    #[test]
+    fn validate_rejects_min_connections_above_max_on_built_config() {
+        let config = Config {
+            db_min_connections: 20,
+            db_max_connections: 10,
+            ..Config::default_for_test()
+        };
+        assert_invalid(config, "PREDIFI_DB_MIN_CONNECTIONS");
+    }
+
+    #[test]
+    fn validate_rejects_negative_cache_ttl_not_below_positive_ttl() {
+        let config = Config {
+            pool_negative_cache_ttl_secs: POOL_CACHE_POSITIVE_TTL_SECS,
+            ..Config::default_for_test()
+        };
+        assert_invalid(config, "PREDIFI_POOL_NEGATIVE_CACHE_TTL_SECS");
+
+        let ok = Config {
+            pool_negative_cache_ttl_secs: POOL_CACHE_POSITIVE_TTL_SECS - 1,
+            ..Config::default_for_test()
+        };
+        assert!(ok.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_malformed_sentry_dsn() {
+        for dsn in ["not-a-url", "ftp://key@sentry.io/1", "https:///42"] {
+            let config = Config {
+                sentry_dsn: Some(dsn.to_string()),
+                ..Config::default_for_test()
+            };
+            assert_invalid(config, "PREDIFI_SENTRY_DSN");
+        }
+    }
+
+    #[test]
+    fn validate_accepts_well_formed_sentry_dsn() {
+        let config = Config {
+            sentry_dsn: Some(String::from("https://publickey@o0.ingest.sentry.io/42")),
+            ..Config::default_for_test()
+        };
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_push_gateway_url_without_host() {
+        let config = Config {
+            push_gateway_url: Some(String::from("https:///push")),
+            ..Config::default_for_test()
+        };
+        assert_invalid(config, "PREDIFI_PUSH_GATEWAY_URL");
+    }
+
+    #[test]
+    fn config_rejects_zero_port_via_env() {
+        let vars = HashMap::from([(String::from("PREDIFI_APP_PORT"), String::from("0"))]);
+        assert!(matches!(
+            Config::from_map(&vars),
+            Err(ConfigError::InvalidValue { key: "PREDIFI_APP_PORT", .. })
         ));
     }
 }
