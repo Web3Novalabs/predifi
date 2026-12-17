@@ -7,11 +7,7 @@ import { formatUsd } from "@/lib/stakeFilters";
 
 interface BalanceSectionProps {
     isLoading?: boolean;
-    /**
-     * Total balance in USD.
-     * - `undefined`: not loaded yet, a skeleton is shown.
-     * - `null`: unavailable (no wallet, or the lookup failed), "Unavailable" is shown.
-     */
+    
     balance?: number | string | null;
     /** Rewards in USD. `undefined` shows a skeleton, `null` shows an em dash. */
     rewards?: number | string | null;

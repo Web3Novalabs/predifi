@@ -5,9 +5,7 @@ import { Trophy, Star, TrendingUp, Users, ChevronUp, ChevronDown } from "lucide-
 import { cn } from "@/lib/utils";
 import { Card, CardContent, CardHeader, CardTitle, Skeleton } from "@/components/ui";
 
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
+
 
 export interface LeaderboardEntry {
   rank: number;
