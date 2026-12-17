@@ -56,6 +56,7 @@ mod edge_case_tests;
 mod batch_claim_winnings_boundary_tests;
 mod treasury;
 mod creator_incentive;
+mod pool_template;
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, symbol_short, token,
@@ -146,6 +147,18 @@ pub use referral::{
 pub use treasury::{
     EmergencyWithdrawEvent,
     TreasuryWithdrawnEvent,
+};
+pub use pool_template::{
+    PoolCreatedFromTemplateEvent,
+    PoolTemplateData,
+    PoolTemplateDeletedEvent,
+    PoolTemplateSavedEvent,
+};
+pub use creator_incentive::{
+    CreatorIncentiveConfigUpdatedEvent,
+    CreatorIncentivePaidEvent,
+    CreatorStats,
+    PoolQualityMetrics,
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -546,6 +559,16 @@ pub enum DataKey {
     /// Reputation counter: cumulative incentive amount a creator has earned
     /// across all pools: `CreatorTotalIncentive(creator)` -> `i128`.
     CreatorTotalIncentive(Address),
+
+    // ── Issue #2202: Pool templates ──────────────────────────────────────────
+    /// Per-creator monotonic template ID counter:
+    /// `PoolTemplateCtr(creator)` -> `u32`
+    PoolTemplateCtr(Address),
+    /// Saved pool template: `PoolTemplate(creator, template_id)` -> `PoolTemplateData`
+    PoolTemplate(Address, u32),
+    /// Pool quality score cached at resolution time:
+    /// `PoolQualityScore(pool_id)` -> `u32`  (0-100)
+    PoolQualityScore(u64),
 }
 
 // ── Events ───────────────────────────────────────────────────────────────────

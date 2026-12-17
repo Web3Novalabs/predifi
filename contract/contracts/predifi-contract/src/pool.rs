@@ -2661,6 +2661,48 @@ impl PredifiContract {
 
         Ok(())
     }
+
+    /// Fetch up to `MAX_BATCH` pools in a single call, reducing the number of
+    /// separate `get_pool` round-trips a client needs.
+    ///
+    /// This is the primary performance optimisation for pool enumeration (issue #2203).
+    /// Callers supply a vec of pool IDs (e.g., obtained from `get_active_pools`) and
+    /// receive the full `Pool` structs in the same order.
+    ///
+    /// Pools that do not exist are silently skipped so the response length may be
+    /// shorter than `pool_ids.len()`. This prevents a single missing pool from
+    /// aborting the whole batch query.
+    ///
+    /// # Errors
+    /// * `InvalidData` — `pool_ids` is empty or exceeds 50 entries.
+    pub fn get_pool_batch(env: Env, pool_ids: Vec<u64>) -> Result<Vec<Pool>, PredifiError> {
+        const MAX_BATCH: u32 = 50;
+        let len = pool_ids.len();
+        if len == 0 || len > MAX_BATCH {
+            return Err(PredifiError::InvalidData);
+        }
+
+        let mut results = Vec::new(&env);
+        for pool_id in pool_ids.iter() {
+            let pool_key = DataKey::Pool(pool_id);
+            if let Some(pool) = env.storage().persistent().get::<_, Pool>(&pool_key) {
+                Self::extend_persistent(&env, &pool_key);
+                results.push_back(pool);
+            }
+        }
+        Ok(results)
+    }
+
+    /// Return the total number of pools ever created (the current pool ID counter).
+    ///
+    /// Unlike `get_active_pools_count`, this count includes resolved and canceled
+    /// pools. Useful for pagination over the full historical pool set.
+    pub fn get_total_pools_count(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::PoolIdCtr)
+            .unwrap_or(0u64)
+    }
 }
 
 // ── Non-exported helpers ────────────────────────────────────────────────────
