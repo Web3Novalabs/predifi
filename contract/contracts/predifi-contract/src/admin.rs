@@ -818,6 +818,32 @@ impl PredifiContract {
         whitelist
     }
 
+    /// Check whether each address in `tokens` is currently whitelisted.
+    ///
+    /// Returns a `Vec<bool>` of the same length as `tokens`, where `true`
+    /// means that token is on the whitelist. This batch query saves the caller
+    /// N round-trips when checking many tokens at once.
+    ///
+    /// # Errors
+    /// * `InvalidData` — `tokens` is empty or exceeds 100 entries.
+    pub fn batch_check_token_whitelist(
+        env: Env,
+        tokens: Vec<Address>,
+    ) -> Result<Vec<bool>, PredifiError> {
+        const MAX_BATCH_SIZE: u32 = 100;
+        let batch_size = tokens.len();
+        if batch_size == 0 || batch_size > MAX_BATCH_SIZE {
+            return Err(PredifiError::InvalidData);
+        }
+
+        let mut results = Vec::new(&env);
+        for token in tokens.iter() {
+            let key = DataKey::TokenWl(token.clone());
+            results.push_back(env.storage().persistent().has(&key));
+        }
+        Ok(results)
+    }
+
     /// Upgrade the contract Wasm code. Only callable by Admin (role 0).
     /// Upgrade the contract to new Wasm code.
     ///
