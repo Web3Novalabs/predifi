@@ -39,7 +39,7 @@ pub const USER_PREDICTIONS_CACHE_TTL: u64 = 45;
 /// missed invalidation. The cache warmer refreshes it at half this interval.
 pub const STATS_CACHE_TTL: u64 = 60;
 
-/// Default TTL for cached global leaderboards (60 seconds).
+
 ///
 /// Leaderboards are aggregate `GROUP BY` queries over every prediction and are
 /// requested on every dashboard / leaderboard page view (#2205).
