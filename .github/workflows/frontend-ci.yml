@@ -2,7 +2,7 @@ name: Frontend CI/CD
 
 on:
   push:
-    branches: ["main", "frontend"]
+    branches: ["main", "develop", "frontend"]
     paths:
       - "frontend/**"
       - "backend/Cargo.toml"
@@ -19,7 +19,7 @@ on:
       - "backend/src/redis_cache.rs"
       - ".github/workflows/frontend-ci.yml"
   pull_request:
-    branches: ["main", "frontend"]
+    branches: ["main", "develop", "frontend"]
     paths:
       - "frontend/**"
       - "backend/Cargo.toml"
@@ -44,6 +44,7 @@ concurrency:
 
 permissions:
   contents: read
+  pull-requests: write   # needed to post preview deployment URL comment
 
 env:
   NODE_VERSION: "20"
@@ -63,29 +64,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # This job does compile Rust (Issue #2109). `pnpm generate:api` runs
-      # `frontend/scripts/generate-api-types.mjs`, which — unless `SPEC` is set
-      # — shells out to:
-      #
-      #   cargo run --manifest-path backend/Cargo.toml --bin predifi-openapi
-      #
-      # to export the spec straight from `backend/src/openapi.rs`. That is
-      # deliberate: generating from the Rust source (not the committed
-      # `backend/openapi.json`) is what makes a backend schema change that
-      # breaks the pool client fail `pnpm typecheck` here, and it is why this
-      # workflow's `paths:` filter includes the backend OpenAPI sources.
-      #
-      # Removing the toolchain would make the "Generate API types" step fail
-      # with `spawnSync cargo ENOENT`. Instead the toolchain stays and the
-      # Cargo registry and the `predifi-openapi` build are cached below, so
-      # warm runs skip both the crate downloads and most of the compile.
+      # `pnpm generate:api` shells out to `cargo run --bin predifi-openapi` to
+      # export the OpenAPI spec directly from Rust source. This means a backend
+      # schema change that breaks the pool client will fail `pnpm typecheck`
+      # here, which is intentional. The Cargo cache below keeps warm runs fast.
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      # Keyed on `backend/Cargo.lock`, mirroring the cache in `backend.yml`.
-      # Kept under its own `frontend-` prefix so the frontend job (which only
-      # builds the `predifi-openapi` binary in the dev profile) never restores
-      # or overwrites the backend job's larger test/clippy target directory.
       - name: Cache Cargo registry and OpenAPI exporter build
         uses: actions/cache@v4
         with:
@@ -116,26 +101,18 @@ jobs:
       - name: Generate API types
         run: pnpm generate:api
 
-      - name: Type check generated API types
+      - name: Type check
         run: pnpm typecheck
 
       - name: Security audit
         run: pnpm audit --audit-level=high
 
-      - name: Format Check (Lint)
+      - name: Lint
         run: pnpm run lint -- --max-warnings=0
 
-      # Coverage replaces the plain test run rather than sitting alongside it
-      # (Issue #1812) — running the suite twice doubles the slowest step in this
-      # job for no extra signal. `--coverage` still fails the job on a failing
-      # test, so nothing is lost.
-      - name: Run Unit & Component Tests with coverage
+      - name: Unit & component tests with coverage
         run: pnpm run test:coverage
 
-      # Published to the job summary so the figure is visible from the Actions
-      # tab without downloading an artifact or scrolling the log. A coverage
-      # number nobody sees does not change behaviour, which is the whole point
-      # of the issue.
       - name: Publish coverage summary
         if: always()
         run: |
@@ -156,35 +133,8 @@ jobs:
             else
               echo "_No coverage summary produced — the test step likely failed before coverage was written._"
             fi
-            echo
-            echo "<details><summary>Per-directory breakdown</summary>"
-            echo
-            echo '```'
-            # The per-file table, folded to directories so a gap is locatable
-            # without reading 51 rows.
-            if [ -f coverage/lcov.info ]; then
-              awk -F: '
-                /^SF:/  { path = $2; sub(/\/[^\/]*$/, "", path); dir = path }
-                /^LF:/  { found[dir] += $2 }
-                /^LH:/  { hit[dir]   += $2 }
-                END {
-                  printf "%-45s %8s %10s\n", "DIRECTORY", "LINES", "COVERED"
-                  for (d in found) {
-                    pct = found[d] > 0 ? (hit[d] * 100 / found[d]) : 0
-                    printf "%-45s %8d %9.1f%%\n", d, found[d], pct
-                  }
-                }
-              ' coverage/lcov.info | sort
-            else
-              echo "no lcov.info"
-            fi
-            echo '```'
-            echo
-            echo "</details>"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # Kept even on a failing run: when a test breaks, the HTML report is how
-      # you find out what else that file was the only cover for.
       - name: Upload coverage report
         if: always()
         uses: actions/upload-artifact@v4
@@ -194,7 +144,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-      - name: Build Check
+      - name: Build verification
         run: pnpm run build
 
   lighthouse:
@@ -215,12 +165,12 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: latest
+          version: ${{ env.PNPM_VERSION }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: ${{ env.NODE_VERSION }}
           cache: "pnpm"
           cache-dependency-path: frontend/pnpm-lock.yaml
 
@@ -242,6 +192,7 @@ jobs:
           uploadArtifacts: true
           temporaryPublicStorage: true
           budgetPath: .github/lighthouse/budget.json
+          configPath: frontend/lighthouserc.json
         env:
           LHCI_GITHUB_APP_TOKEN: ${{ secrets.LHCI_GITHUB_APP_TOKEN }}
 
@@ -255,3 +206,87 @@ jobs:
             echo
             echo "See the uploaded Lighthouse report artifact for per-route details."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  preview:
+    name: Preview Deployment
+    runs-on: ubuntu-latest
+    needs: quality
+    if: github.event_name == 'pull_request'
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+
+    defaults:
+      run:
+        working-directory: ./frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "pnpm"
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build for preview
+        run: pnpm run build
+        env:
+          NODE_ENV: production
+          NEXT_PUBLIC_API_BASE_URL: ${{ vars.PREVIEW_API_BASE_URL || 'https://api-staging.predifi.app' }}
+          NEXT_PUBLIC_STELLAR_NETWORK: TESTNET
+
+      - name: Deploy preview to Vercel
+        id: deploy
+        # Requires VERCEL_TOKEN, VERCEL_ORG_ID, and VERCEL_PROJECT_ID secrets.
+        # If those are not configured the step is skipped gracefully via the
+        # `if` guard below; CI still passes, only the preview URL is omitted.
+        if: >
+          secrets.VERCEL_TOKEN != '' &&
+          secrets.VERCEL_ORG_ID != '' &&
+          secrets.VERCEL_PROJECT_ID != ''
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          npm install -g vercel@latest --quiet
+          PREVIEW_URL=$(vercel deploy --prebuilt --token "$VERCEL_TOKEN" 2>&1 | tail -1)
+          echo "preview_url=$PREVIEW_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Comment preview URL on PR
+        if: steps.deploy.outputs.preview_url != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const previewUrl = '${{ steps.deploy.outputs.preview_url }}';
+            const sha = context.payload.pull_request.head.sha.substring(0, 7);
+            const body = [
+              '## 🚀 Preview Deployment',
+              '',
+              `**URL:** ${previewUrl}`,
+              `**Commit:** \`${sha}\``,
+              '',
+              '| Route | Link |',
+              '|---|---|',
+              `| Home | [/](${previewUrl}/) |`,
+              `| Markets | [/markets](${previewUrl}/markets) |`,
+              `| Leaderboard | [/leaderboard](${previewUrl}/leaderboard) |`,
+            ].join('\n');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+              body,
+            });

@@ -1,9 +1,11 @@
 # PrediFi local development environment.
 #
+#   cp .env.example .env                       # one-time setup
 #   docker compose up                          # postgres, redis, stellar, backend, frontend
 #   docker compose --profile logging up        # ... plus Loki, Promtail and Grafana
 #
-# Credentials below are development-only defaults. See docs/local-development.md.
+# Credentials below are development-only defaults. See docs/local-development.md
+# and .env.example for the full variable reference.
 name: predifi
 
 services:
@@ -19,6 +21,10 @@ services:
       - "5432:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
+      # SQL files in docker/init-db/ are executed once on first container start
+      # (standard PostgreSQL initdb.d convention). Useful for creating extra
+      # roles or test fixtures that the Rust seeder doesn't cover.
+      - ./docker/init-db:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d predifi"]
       interval: 10s
