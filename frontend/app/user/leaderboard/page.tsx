@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import Link from "next/link";
 import { cn } from "@/lib/utils";
 import {
   fetchLeaderboard,
@@ -139,9 +140,12 @@ export default function LeaderboardPage() {
                     <span className="w-6 shrink-0 text-sm font-semibold text-zinc-500 tabular-nums">
                       #{entry.rank}
                     </span>
-                    <span className="truncate text-sm font-medium text-white">
+                    <Link
+                      href={`/user/profile/${encodeURIComponent(entry.user_address)}`}
+                      className="truncate text-sm font-medium text-white hover:text-[#37B7C3] transition-colors"
+                    >
                       {shortAddress(entry.user_address)}
-                    </span>
+                    </Link>
                   </div>
                   <div className="flex shrink-0 items-center gap-4 text-sm tabular-nums">
                     {isWinningsEntry(entry) ? (
