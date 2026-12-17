@@ -1130,6 +1130,7 @@ mod tests {
     fn migrations_have_unique_versions() {
         let migrator = sqlx::migrate!("./migrations");
         let mut versions = HashSet::new();
+        let mut previous_version = 0;
         for migration in migrator.iter() {
             assert!(
                 versions.insert(migration.version),
@@ -1137,6 +1138,13 @@ mod tests {
                 migration.version,
                 migration.description
             );
+            assert!(
+                migration.version > previous_version,
+                "migration versions must be strictly increasing: {} followed {}",
+                previous_version,
+                migration.version
+            );
+            previous_version = migration.version;
         }
     }
 
