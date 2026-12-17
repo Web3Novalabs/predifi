@@ -32,6 +32,8 @@
 
 The PrediFi backend API is an asynchronous Rust service built on Axum and Tokio. It provides indexed reads, real-time WebSocket feeds, and cached calculations for the PrediFi prediction market protocol running on Stellar/Soroban.
 
+Paginated list endpoints accept offsets from 0 through 10,000. Larger offsets return HTTP 400 with error code `INVALID_INPUT`. The `/pools` endpoint caches only its first five pages.
+
 ### Generating and Checking the OpenAPI Spec
 
 The OpenAPI definition is maintained in code via `backend/src/openapi.rs` using `utoipa`. The compiled CLI tool `predifi-openapi` enables automated export, validation, and continuous integration verification without needing to spin up database dependencies:
@@ -92,10 +94,18 @@ Authorization: Bearer <jwt_access_token>
 
 ### Obtaining and Refreshing Tokens
 
-1. **Sign-In Flow**:
-   - The user connects their wallet (e.g., Freighter).
-   - The frontend generates a nonce challenge and requests the wallet to sign it with `signAuthEntry` or signature of challenge message.
-   - The backend validates the cryptographic signature against the user's public address and returns an access token and refresh token.
+1. **Sign-In Flow** (wallet challenge/response):
+   - `POST /api/v1/auth/challenge` with `{"address":"G..."}` returns a random
+     `nonce`, the exact `message` to sign (`Domain: predifi.login.v1`), and
+     `expires_in: 300`. The nonce is stored in Redis with a 5-minute TTL.
+   - The wallet signs `message` with its ed25519 key and the client calls
+     `POST /api/v1/auth/verify` with
+     `{"address":"G...","nonce":"...","signature":"<base64 64-byte signature>"}`.
+   - The backend verifies the signature against the address's public key,
+     consumes the single-use nonce, and returns `access_token` and
+     `refresh_token`. Any failure (bad address, stale/unknown nonce or bad
+     signature) returns a generic `401` without revealing which check failed.
+   - Both endpoints are in the Token rate-limit tier (10 requests / 60 s).
 2. **Token Refresh Endpoint**:
    - `POST /api/v1/auth/refresh` rotates an unexpired refresh token into a new access/refresh pair.
 
@@ -484,7 +494,7 @@ Retrieve a paginated list of prediction market pools filtered by category, statu
 | `category` | string | No | - | Category filter e.g. `Crypto`, `Sports`, `Politics`, `Economics`. |
 | `status` | string | No | `active` | Filter by state: `active`, `closed`, `settled`. |
 | `limit` | integer | No | 20 | Page size (1 to 100). |
-| `offset` | integer | No | 0 | Number of rows to skip. |
+| `offset` | integer | No | 0 | Number of rows to skip (0 to 10,000). Values above 10,000 return `400 INVALID_INPUT`. |
 
 ##### Response (200 OK)
 ```json
@@ -633,7 +643,7 @@ Query platform leaderboards ranked by total betting volume or aggregate winnings
 |-----------|------|----------|---------|-------------|
 | `rank_by` | string | No | `volume` | Ranking mode: `volume` or `winnings`. |
 | `limit` | integer | No | 20 | Page size (1 to 100). |
-| `offset` | integer | No | 0 | Page offset. |
+| `offset` | integer | No | 0 | Page offset (0 to 10,000). Values above 10,000 return `400 INVALID_INPUT`. |
 
 ##### Response (200 OK - Ranked by Volume)
 ```json
@@ -658,6 +668,8 @@ Query platform leaderboards ranked by total betting volume or aggregate winnings
 
 #### `GET /api/v1/users/{address}/history`
 Fetch raw chronological prediction history for a specific Stellar address.
+
+The `offset` query parameter is limited to 0–10,000; larger values return `400 INVALID_INPUT`.
 
 - **Tag**: `predictions`
 - **Rate Limit**: User tier (30 req / 60s)
@@ -687,6 +699,8 @@ Fetch raw chronological prediction history for a specific Stellar address.
 
 #### `GET /api/v1/users/{address}/predictions`
 Fetch enhanced predictions augmented with current pool state and user win status.
+
+The `offset` query parameter is limited to 0–10,000; larger values return `400 INVALID_INPUT`.
 
 - **Tag**: `predictions`
 - **Rate Limit**: User tier (30 req / 60s)
@@ -783,7 +797,7 @@ Per-pool referral earnings breakdown matching `ReferralEarningsResponse` schema.
 
 ### Indexer Ingestion (Internal)
 
-These endpoints ingest events emitted by the Soroban contract. In production, access is restricted to authenticated internal indexer microservices.
+These endpoints ingest events emitted by the Soroban contract. Access is restricted to authenticated internal indexer microservices: send the shared secret `PREDIFI_INDEXER_API_KEY` in an `x-indexer-key` header (or as `Authorization: Bearer <key>`). Requests with a missing, wrong, or unconfigured key return `401`. The same check is applied once by middleware to all three ingest routes.
 
 #### `POST /api/v1/indexer/pool-created`
 - **Tag**: `indexer`
@@ -837,13 +851,33 @@ These endpoints ingest events emitted by the Soroban contract. In production, ac
 
 ### Tags, Notifications & Templates
 
+#### `GET /api/v1/users/{address}/email`
+
+Returns the email opt-in state for a wallet. The public response never contains the full registered address: the local part is masked (e.g. `u***@example.com`). `has_email` indicates whether an email is registered. The full address is only intended for a future authenticated owner-only endpoint.
+
+##### Response (200 OK)
+```json
+{
+  "status": "success",
+  "data": {
+    "address": "GBZXN7PIRZGNMHGA728JAGEL2OC4AHFAXE2XZ2VY5UZWFEXU272K5635",
+    "email": "u***@example.com",
+    "email_enabled": true,
+    "has_email": true
+  }
+}
+```
+
 - `GET /api/v1/tags`: List active searchable pool tags.
-- `PATCH /api/v1/pools/{id}/tags`: Update tag list for a pool (requires creator auth).
+- `PATCH /api/v1/pools/{id}/tags`: Admin-only for now — requires the `x-admin-api-key` header; the `creator` in the body is no longer trusted as proof of identity.
+- `POST /api/v1/pools/{id}/pay-creator-incentive`: Internal only — requires `x-indexer-key` (or the admin key); Write rate-limit tier.
 - `GET /api/v1/users/{address}/profile`: Fetch comprehensive user profile statistics.
 - `GET /api/v1/users/{address}/interests` / `PUT /api/v1/users/{address}/interests`: Get/set user category interest preferences.
 - `GET /api/v1/notifications/{address}`: List pending user activity notifications.
 - `POST /api/v1/notifications/{address}/read`: Mark notifications as acknowledged.
 - `GET /api/v1/pool-templates` / `POST /api/v1/pool-templates`: Manage recurring prediction templates.
+
+For `GET /api/v1/notifications/{address}`, `offset` is limited to 0–10,000; larger values return `400 INVALID_INPUT`.
 
 ---
 

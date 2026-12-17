@@ -5,6 +5,7 @@
 //! handlers live here so both binaries (and the test suite) share a single
 //! source of truth.
 
+pub mod auth_challenge;
 pub mod cache_warmer;
 pub mod config;
 pub mod constants;
@@ -21,12 +22,14 @@ pub mod openapi;
 pub mod pool_cache;
 pub mod price_cache;
 pub mod profile;
+pub mod push;
 pub mod rate_limit;
 pub mod redis_cache;
 pub mod referrals;
 pub mod request_logger;
 pub mod response;
 pub mod routes;
+pub mod search;
 pub mod seed;
 pub mod server;
 pub mod session;
@@ -35,6 +38,7 @@ pub mod tags;
 pub mod telemetry;
 pub mod tracing_context;
 pub mod validated_types;
+pub mod waitlist;
 pub mod worker;
 pub mod ws;
 

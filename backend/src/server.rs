@@ -97,7 +97,29 @@ async fn root() -> Json<serde_json::Value> {
     Json(json!({ "message": "Welcome to the PrediFi backend", "api": "/api/v1" }))
 }
 
-async fn metrics_handler(State(state): State<crate::routes::v1::AppState>) -> impl IntoResponse {
+async fn metrics_handler(
+    State(state): State<crate::routes::v1::AppState>,
+    headers: http::HeaderMap,
+) -> impl IntoResponse {
+    // When PREDIFI_METRICS_TOKEN is set, require a matching Bearer token.
+    // Comparison is constant-time to prevent timing attacks.
+    if let Some(expected) = &state.config.metrics_token {
+        let authorized = headers
+            .get(http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()))
+            .unwrap_or(false);
+
+        if !authorized {
+            return (
+                axum::http::StatusCode::UNAUTHORIZED,
+                [(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                String::from("unauthorized"),
+            );
+        }
+    }
+
     match state.metrics.gather_text() {
         Ok(body) => (
             axum::http::StatusCode::OK,
@@ -112,7 +134,14 @@ async fn metrics_handler(State(state): State<crate::routes::v1::AppState>) -> im
     }
 }
 
-// ── Router builders ───────────────────────────────────────────────────────────
+/// Constant-time byte comparison to prevent timing attacks when validating
+/// bearer tokens.
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
 
 /// Build the full router without a DB pool (for tests / rate-limit tests).
 ///
@@ -285,8 +314,9 @@ pub async fn run(config: Config) {
 /// # Shutdown order
 /// 1. `signal` resolves → Axum stops accepting new connections.
 /// 2. In-flight requests drain (bounded by `config.shutdown_timeout_secs`).
-/// 3. Open WebSocket connections are sent a Close frame and given the same
-///    budget to disconnect cleanly (see [`shutdown::drain_websockets`]).
+/// 3. Open WebSocket connections receive a Close frame concurrently with the
+///    HTTP drain and are given the same budget to disconnect cleanly (see
+///    [`shutdown::drain_websockets`]).
 /// 4. Background workers (price-cache fetcher, Stellar listener,
 ///    notification sweep, pool cache warmer) are given the same budget to
 ///    finish their current unit of work before being aborted (see
@@ -332,18 +362,20 @@ where
     let listener_redis = redis.clone();
     let listener_rpc_timeout = Duration::from_secs(config.rpc_timeout_secs);
     let listener_batch_size = config.indexer_max_batch_size;
+    let listener_contract_id = config.predifi_contract_id.clone();
 
     // spawn_worker roots the listener under a named OTel span so all Stellar
     // sync traces are correlated in the trace backend.
     let listener_handle: JoinHandle<()> =
         crate::tracing_context::spawn_worker("stellar_listener", async move {
-            crate::worker::stellar_listener::run_worker(
+            crate::worker::stellar_listener::run_worker_with_start_ledger(
                 listener_rpc_url,
                 listener_pool,
                 listener_event_bus,
                 listener_redis,
                 listener_rpc_timeout,
                 listener_batch_size,
+                listener_contract_id,
             )
             .await;
         });
@@ -353,10 +385,17 @@ where
     // Every insert is deduplicated on the DB side, so this can run on a fixed
     // interval without ever double-notifying a user.
     let notifications_pool = pool.clone();
+    let notifications_smtp = crate::email::SmtpConfig::from_config(&config);
+    let notifications_push = crate::push::PushConfig::from_config(&config);
     let notifications_handle: JoinHandle<()> =
         crate::tracing_context::spawn_worker("notification_sweep", async move {
-            crate::notifications::run_sweep_loop(notifications_pool, Duration::from_secs(300))
-                .await;
+            crate::notifications::run_sweep_loop_with_delivery(
+                notifications_pool,
+                Duration::from_secs(300),
+                notifications_smtp,
+                notifications_push,
+            )
+            .await;
         });
 
     // Proactively refreshes the Redis cache for the default, first-page
@@ -413,11 +452,13 @@ where
 
     info!(address = %bind_addr, "backend server listening");
 
+    let shutdown_token = shutdown_event_bus.ws_shutdown_token();
+    let graceful_shutdown = shutdown::signal_websockets_on_shutdown(signal, shutdown_token);
     let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(signal);
+    .with_graceful_shutdown(graceful_shutdown);
 
     let drain_timeout = Duration::from_secs(config.shutdown_timeout_secs.max(1));
 

@@ -13,7 +13,7 @@ mod benchmark_tests {
     use soroban_sdk::{
         symbol_short,
         testutils::{Address as _, Ledger},
-        token, Address, Env, String, Vec, xdr,
+        token, Address, Env, String, Vec,
     };
 
     mod dummy_access_control {
@@ -122,6 +122,64 @@ mod benchmark_tests {
         let budget_create = env.cost_estimate().budget().cpu_instruction_cost();
         std::println!("[gas] create_pool(100 outcomes) cpu={}", budget_create);
 
+        // Compare the old per-outcome storage representation with the current
+        // single-key batch representation using identical pre-populated data.
+        let benchmark_pool_id = pool_id + 1_000_000;
+        let batch_key = DataKey::OutStakes(benchmark_pool_id);
+        let mut stakes = Vec::new(&env);
+        for i in 0..options_count {
+            let stake = i as i128;
+            stakes.push_back(stake);
+            env.storage()
+                .persistent()
+                .set(&DataKey::OutStake(benchmark_pool_id, i), &stake);
+        }
+        env.storage().persistent().set(&batch_key, &stakes);
+
+        env.cost_estimate().budget().reset_default();
+        for i in 0..options_count {
+            let _: Option<i128> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::OutStake(benchmark_pool_id, i));
+        }
+        let legacy_read_cpu = env.cost_estimate().budget().cpu_instruction_cost();
+
+        env.cost_estimate().budget().reset_default();
+        let _: Option<Vec<i128>> = env.storage().persistent().get(&batch_key);
+        let batch_read_cpu = env.cost_estimate().budget().cpu_instruction_cost();
+        std::println!(
+            "[gas] outcome-stake reads (legacy scalar -> batch): {} -> {} cpu",
+            legacy_read_cpu,
+            batch_read_cpu
+        );
+        assert!(
+            batch_read_cpu < legacy_read_cpu,
+            "batched outcome-stake reads should cost less than 100 scalar reads"
+        );
+
+        env.cost_estimate().budget().reset_default();
+        for i in 0..options_count {
+            let stake = stakes.get(i).unwrap_or(0);
+            env.storage()
+                .persistent()
+                .set(&DataKey::OutStake(benchmark_pool_id, i), &stake);
+        }
+        let legacy_write_cpu = env.cost_estimate().budget().cpu_instruction_cost();
+
+        env.cost_estimate().budget().reset_default();
+        env.storage().persistent().set(&batch_key, &stakes);
+        let batch_write_cpu = env.cost_estimate().budget().cpu_instruction_cost();
+        std::println!(
+            "[gas] outcome-stake writes (legacy scalar -> batch): {} -> {} cpu",
+            legacy_write_cpu,
+            batch_write_cpu
+        );
+        assert!(
+            batch_write_cpu < legacy_write_cpu,
+            "batched outcome-stake writes should cost less than 100 scalar writes"
+        );
+
         let user1 = Address::generate(&env);
         token_admin_client.mint(&user1, &1000);
         env.cost_estimate().budget().reset_default();
@@ -216,7 +274,10 @@ mod benchmark_tests {
         // Later predictions should stay in a stable band (batch path amortized)
         let first = predict_costs[0];
         let last = *predict_costs.last().unwrap();
-        assert!(last < first.saturating_mul(2), "prediction cost regressed badly");
+        assert!(
+            last < first.saturating_mul(2),
+            "prediction cost regressed badly"
+        );
     }
 
     #[test]
@@ -320,8 +381,7 @@ mod benchmark_tests {
         for i in 0..n_predictions {
             let user = Address::generate(&env);
             token_admin_client.mint(&user, &1000);
-            client
-                .place_prediction(&user, &pool_id, &100, &(i % options_count), &None, &None);
+            client.place_prediction(&user, &pool_id, &100, &(i % options_count), &None, &None);
             tracked_users.push(user);
 
             let bytes_after = measure_pool_footprint(&env, pool_id, &tracked_users);
@@ -371,19 +431,18 @@ mod benchmark_tests {
             .persistent()
             .get(&pool_key)
             .expect("Pool must exist");
-        total += xdr::to_xdr(&pool_key).unwrap().len();
-        total += xdr::to_xdr(&pool).unwrap().len();
+        total += env.to_xdr(&pool_key).len() as usize;
+        total += env.to_xdr(&pool).len() as usize;
 
-        // Outcome stakes (OutStake entries)
-        for outcome in 0u32..pool.outcome_stakes.len() {
-            let stake_key = DataKey::OutStake(pool_id, outcome);
-            let stake: i128 = env
-                .storage()
-                .persistent()
-                .get(&stake_key)
-                .unwrap_or(0);
-            total += xdr::to_xdr(&stake_key).unwrap().len();
-            total += xdr::to_xdr(&stake).unwrap().len();
+        // Batched outcome stakes use one persistent entry, not one per outcome.
+        let stakes_key = DataKey::OutStakes(pool_id);
+        if let Some(stakes) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Vec<i128>>(&stakes_key)
+        {
+            total += env.to_xdr(&stakes_key).len() as usize;
+            total += env.to_xdr(&stakes).len() as usize;
         }
 
         // Per-user prediction entries
@@ -391,29 +450,29 @@ mod benchmark_tests {
             // Prediction record
             let pred_key = DataKey::Pred(user.clone(), pool_id);
             if let Some(pred) = env.storage().persistent().get(&pred_key) {
-                total += xdr::to_xdr(&pred_key).unwrap().len();
-                total += xdr::to_xdr(&pred).unwrap().len();
+                total += env.to_xdr(&pred_key).len() as usize;
+                total += env.to_xdr(&pred).len() as usize;
             }
 
             // Claimed sentinel
             let claimed_key = DataKey::Claimed(user.clone(), pool_id);
             if let Some(claimed) = env.storage().persistent().get(&claimed_key) {
-                total += xdr::to_xdr(&claimed_key).unwrap().len();
-                total += xdr::to_xdr(&claimed).unwrap().len();
+                total += env.to_xdr(&claimed_key).len() as usize;
+                total += env.to_xdr(&claimed).len() as usize;
             }
 
             // Last prediction time (global, not per-pool)
             let lpt_key = DataKey::LastPredictionTime(user.clone());
             if let Some(lpt) = env.storage().persistent().get(&lpt_key) {
-                total += xdr::to_xdr(&lpt_key).unwrap().len();
-                total += xdr::to_xdr(&lpt).unwrap().len();
+                total += env.to_xdr(&lpt_key).len() as usize;
+                total += env.to_xdr(&lpt).len() as usize;
             }
 
             // User prediction count
             let cnt_key = DataKey::UsrPrdCnt(user.clone());
             if let Some(cnt) = env.storage().persistent().get(&cnt_key) {
-                total += xdr::to_xdr(&cnt_key).unwrap().len();
-                total += xdr::to_xdr(&cnt).unwrap().len();
+                total += env.to_xdr(&cnt_key).len() as usize;
+                total += env.to_xdr(&cnt).len() as usize;
             }
         }
 

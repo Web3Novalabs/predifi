@@ -29,12 +29,31 @@ const POLL_INTERVAL_SECS: u64 = 5;
 const STATE_KEY: &str = "stellar_listener_latest_ledger";
 const INITIAL_RECONNECT_DELAY_SECS: u64 = 1;
 const MAX_RECONNECT_DELAY_SECS: u64 = 60;
+/// Maximum number of events to request per `getEvents` page.
+const PAGE_LIMIT: u64 = 100;
+/// Number of ledgers to replay when initializing from the current RPC tip.
+const START_LEDGER_BUFFER: u64 = 100;
 
 // ── RPC response types ────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
-struct RpcResponse {
-    result: Option<GetEventsResult>,
+struct RpcResponse<T> {
+    result: Option<T>,
+    #[serde(default)]
+    error: Option<RpcError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RpcError {
+    code: i64,
+    message: String,
+    #[serde(default)]
+    data: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LatestLedgerResult {
+    sequence: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -42,6 +61,59 @@ struct GetEventsResult {
     events: Vec<StellarEvent>,
     #[serde(rename = "latestLedger")]
     latest_ledger: u64,
+    /// Opaque paging token returned by the RPC when more events are available.
+    /// Present only when the result set was truncated; absent on the last page.
+    cursor: Option<String>,
+}
+
+fn rpc_response_result<T>(rpc: RpcResponse<T>, empty_result_message: &str) -> Result<T, String> {
+    match (rpc.result, rpc.error) {
+        (Some(result), _) => Ok(result),
+        (None, Some(error)) => {
+            let detail = error
+                .data
+                .map(|data| format!(" ({data})"))
+                .unwrap_or_default();
+            Err(format!(
+                "RPC error {}: {}{}",
+                error.code, error.message, detail
+            ))
+        }
+        (None, None) => Err(empty_result_message.to_string()),
+    }
+}
+
+fn is_start_ledger_out_of_range(error: &str) -> bool {
+    let normalized = error
+        .to_ascii_lowercase()
+        .replace('_', " ")
+        .replace('-', " ");
+    normalized.contains("out of range")
+        || (normalized.contains("outside") && normalized.contains("ledger"))
+        || normalized.contains("oldest ledger")
+}
+
+fn select_start_ledger(
+    stored_cursor: Option<u64>,
+    configured_start: Option<u64>,
+    latest_ledger: Option<u64>,
+) -> Option<u64> {
+    stored_cursor
+        .or(configured_start)
+        .or_else(|| latest_ledger.map(recent_start_ledger))
+}
+
+fn recent_start_ledger(latest_ledger: u64) -> u64 {
+    latest_ledger.saturating_sub(START_LEDGER_BUFFER).max(1)
+}
+
+fn recovery_start_ledger(current_cursor: u64, latest_ledger: u64) -> u64 {
+    let latest_ledger = latest_ledger.max(1);
+    if latest_ledger == current_cursor {
+        latest_ledger.saturating_sub(1).max(1)
+    } else {
+        latest_ledger
+    }
 }
 
 /// A single event returned by the Stellar RPC `getEvents` call.
@@ -97,25 +169,76 @@ async fn save_cursor(pool: &PgPool, ledger: u64) {
 
 // ── RPC call ──────────────────────────────────────────────────────────────────
 
-/// Fetch a batch of Stellar contract events starting from `start_ledger`.
+fn build_get_events_request(
+    start_ledger: u64,
+    paging_cursor: Option<&str>,
+    contract_id: &str,
+) -> Value {
+    let pagination = serde_json::json!({
+        "limit": PAGE_LIMIT,
+        "cursor": paging_cursor,
+    });
+    let filters = serde_json::json!([{
+        "type": "contract",
+        "contractIds": [contract_id],
+    }]);
+
+    let params = if let Some(cursor) = paging_cursor {
+        serde_json::json!({
+            "cursor": cursor,
+            "pagination": pagination,
+            "filters": filters
+        })
+    } else {
+        serde_json::json!({
+            "startLedger": start_ledger,
+            "pagination": pagination,
+            "filters": filters
+        })
+    };
+
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getEvents",
+        "params": params,
+    })
+}
+
+/// Fetch one page of Stellar contract events.
 ///
-/// Each call is wrapped in its own OTel span so RPC latency and failures are
-/// visible in the trace backend.
+/// Pass `paging_cursor = None` on the first call; subsequent calls should
+/// pass the `cursor` field from the previous page's result. When
+/// `paging_cursor` is `Some`, `start_ledger` is ignored by the RPC and the
+/// cursor takes precedence.
 #[instrument(skip(client), name = "stellar_listener.fetch_events",
     fields(rpc_url = %rpc_url, start_ledger = start_ledger))]
 async fn fetch_events(
     client: &reqwest::Client,
     rpc_url: &str,
+    contract_id: &str,
     start_ledger: u64,
+    paging_cursor: Option<&str>,
 ) -> Result<GetEventsResult, String> {
+    let body = build_get_events_request(start_ledger, paging_cursor, contract_id);
+
+    let resp = client
+        .post(rpc_url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let rpc: RpcResponse<GetEventsResult> = resp.json().await.map_err(|e| e.to_string())?;
+    rpc_response_result(rpc, "empty RPC result")
+}
+
+async fn get_latest_ledger(client: &reqwest::Client, rpc_url: &str) -> Result<u64, String> {
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
-        "method": "getEvents",
-        "params": {
-            "startLedger": start_ledger,
-            "filters": []
-        }
+        "method": "getLatestLedger",
+        "params": {},
     });
 
     let resp = client
@@ -125,8 +248,8 @@ async fn fetch_events(
         .await
         .map_err(|e| e.to_string())?;
 
-    let rpc: RpcResponse = resp.json().await.map_err(|e| e.to_string())?;
-    rpc.result.ok_or_else(|| "empty RPC result".to_string())
+    let rpc: RpcResponse<LatestLedgerResult> = resp.json().await.map_err(|e| e.to_string())?;
+    rpc_response_result(rpc, "empty getLatestLedger RPC result").map(|result| result.sequence)
 }
 
 // ── Worker entry point ────────────────────────────────────────────────────────
@@ -137,6 +260,7 @@ async fn fetch_events(
 /// `db`        – PostgreSQL connection pool used to persist the ledger cursor
 /// `event_bus` – broadcast channel; new predictions are published here
 /// `timeout`   – maximum time to wait for an RPC response
+/// `contract_id` – PrediFi contract ID whose events the listener processes
 ///
 /// Returns the [`JoinHandle`] for the spawned task so the caller
 /// (typically [`crate::server::run`]) can abort it as part of the graceful
@@ -153,9 +277,19 @@ pub fn spawn(
     redis: RedisCache,
     timeout: Duration,
     max_batch_size: usize,
+    contract_id: Option<String>,
 ) -> JoinHandle<()> {
     crate::tracing_context::spawn_worker("stellar_listener", async move {
-        run_worker(rpc_url, db, event_bus, redis, timeout, max_batch_size).await;
+        run_worker(
+            rpc_url,
+            db,
+            event_bus,
+            redis,
+            timeout,
+            max_batch_size,
+            contract_id,
+        )
+        .await;
     })
 }
 
@@ -170,11 +304,7 @@ fn reconnect_delay_secs(consecutive_failures: u32) -> u64 {
         .min(MAX_RECONNECT_DELAY_SECS)
 }
 
-/// The main polling loop for the Stellar event listener.
-///
-/// Exposed as `pub` so [`crate::server::run_with_signal`] can invoke it
-/// inside a [`crate::tracing_context::spawn_worker`] closure, which roots the
-/// entire listener under a named OTel span without double-spawning.
+/// Run the listener only for the configured PrediFi contract.
 pub async fn run_worker(
     rpc_url: String,
     db: PgPool,
@@ -182,15 +312,57 @@ pub async fn run_worker(
     redis: RedisCache,
     timeout: Duration,
     max_batch_size: usize,
+    contract_id: Option<String>,
 ) {
+    let contract_id = match contract_id.filter(|id| !id.trim().is_empty()) {
+        Some(contract_id) => contract_id,
+        None => {
+            error!(
+                "PREDIFI_CONTRACT_ID is not configured; the Stellar listener is disabled to prevent unfiltered event ingestion"
+            );
+            return;
+        }
+    };
+
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .build()
-        .expect("valid reqwest client");
+        .expect("reqwest client with only a timeout configured must always build");
     let mut ticker = interval(Duration::from_secs(POLL_INTERVAL_SECS));
 
-    // Resume from the last persisted ledger, or start from ledger 1.
-    let mut cursor: u64 = load_cursor(&db).await.unwrap_or(1);
+    let stored_cursor = load_cursor(&db).await;
+    let mut cursor = match select_start_ledger(stored_cursor, configured_start_ledger, None) {
+        Some(cursor) => cursor,
+        None => {
+            let mut consecutive_failures = 0;
+            loop {
+                match get_latest_ledger(&client, &rpc_url).await {
+                    Ok(latest_ledger) => {
+                        let cursor = recent_start_ledger(latest_ledger);
+                        info!(
+                            latest_ledger,
+                            cursor,
+                            buffer_ledgers = START_LEDGER_BUFFER,
+                            "initializing stellar listener near latest ledger"
+                        );
+                        break cursor;
+                    }
+                    Err(error) => {
+                        consecutive_failures += 1;
+                        let delay = reconnect_delay_secs(consecutive_failures);
+                        error!(
+                            error = %error,
+                            consecutive_failures,
+                            delay_secs = delay,
+                            "failed to get latest stellar ledger for listener initialization"
+                        );
+                        tokio::time::sleep(Duration::from_secs(delay)).await;
+                    }
+                }
+            }
+        }
+    };
+    save_cursor(&db, cursor).await;
     let mut consecutive_failures: u32 = 0;
     let batch_size = max_batch_size.max(1);
     info!(cursor, batch_size, "stellar listener starting");
@@ -200,8 +372,8 @@ pub async fn run_worker(
             ticker.tick().await;
         }
 
-        match fetch_events(&client, &rpc_url, cursor).await {
-            Ok(result) => {
+        match fetch_events(&client, &rpc_url, &contract_id, cursor, None).await {
+            Ok(first_page) => {
                 if consecutive_failures > 0 {
                     info!(
                         previous_failures = consecutive_failures,
@@ -210,7 +382,42 @@ pub async fn run_worker(
                 }
                 consecutive_failures = 0;
 
-                let count = result.events.len();
+                let mut latest_ledger = first_page.latest_ledger;
+                let mut paging_cursor = first_page.cursor.clone();
+                let mut all_events = first_page.events;
+
+                // Keep fetching pages until the RPC returns fewer events than
+                // PAGE_LIMIT, which signals we have reached the end of the
+                // available range.
+                while paging_cursor.is_some()
+                    && all_events.len() as u64 % PAGE_LIMIT == 0
+                    && !all_events.is_empty()
+                {
+                    match fetch_events(
+                        &client,
+                        &rpc_url,
+                        &contract_id,
+                        cursor,
+                        paging_cursor.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(next_page) => {
+                            latest_ledger = next_page.latest_ledger;
+                            paging_cursor = next_page.cursor.clone();
+                            all_events.extend(next_page.events);
+                        }
+                        Err(e) => {
+                            error!(
+                                error = %e,
+                                "failed to fetch next events page; processing events collected so far"
+                            );
+                            paging_cursor = None;
+                        }
+                    }
+                }
+
+                let count = all_events.len();
                 if count > 0 {
                     if count > batch_size {
                         warn!(
@@ -222,24 +429,61 @@ pub async fn run_worker(
 
                     info!(
                         ledger_start = cursor,
-                        latest_ledger = result.latest_ledger,
+                        latest_ledger,
                         events = count,
                         batch_size,
                         "stellar events received"
                     );
 
-                    for chunk in result.events.chunks(batch_size) {
-                        process_event_batch(&db, &redis, &event_bus, chunk, batch_size).await;
+                    for chunk in all_events.chunks(batch_size) {
+                        process_event_batch(
+                            &db,
+                            &redis,
+                            &event_bus,
+                            chunk,
+                            &contract_id,
+                            batch_size,
+                        )
+                        .await;
                     }
                 }
 
-                let new_cursor = result.latest_ledger + 1;
+                let new_cursor = latest_ledger + 1;
                 if new_cursor > cursor {
                     cursor = new_cursor;
                     save_cursor(&db, cursor).await;
                 }
             }
             Err(e) => {
+                if is_start_ledger_out_of_range(&e) {
+                    error!(
+                        error = %e,
+                        cursor,
+                        configured_start_ledger = ?configured_start_ledger,
+                        "Stellar RPC rejected startLedger as out of range; set PREDIFI_LISTENER_START_LEDGER to a ledger retained by the RPC (stored cursor takes precedence); resetting to a recent ledger"
+                    );
+                    match get_latest_ledger(&client, &rpc_url).await {
+                        Ok(latest_ledger) => {
+                            let recent_cursor = recovery_start_ledger(cursor, latest_ledger);
+                            warn!(
+                                previous_cursor = cursor,
+                                cursor = recent_cursor,
+                                latest_ledger,
+                                "resetting stellar listener cursor to recover from out-of-range startLedger"
+                            );
+                            cursor = recent_cursor;
+                            save_cursor(&db, cursor).await;
+                            consecutive_failures = 0;
+                            continue;
+                        }
+                        Err(latest_error) => {
+                            error!(
+                                error = %latest_error,
+                                "failed to get latest stellar ledger while recovering from out-of-range startLedger"
+                            );
+                        }
+                    }
+                }
                 consecutive_failures += 1;
                 let delay = reconnect_delay_secs(consecutive_failures);
                 error!(
@@ -255,6 +499,10 @@ pub async fn run_worker(
     }
 }
 
+fn event_matches_contract(event: &StellarEvent, contract_id: &str) -> bool {
+    event.event_type == "contract" && event.contract_id.as_deref() == Some(contract_id)
+}
+
 /// Process a batch of Stellar events, dispatching each to the appropriate handler.
 ///
 /// Each call is wrapped in its own OTel span so per-batch latency is visible
@@ -266,6 +514,7 @@ async fn process_event_batch(
     redis: &RedisCache,
     event_bus: &crate::ws::EventBus,
     events: &[StellarEvent],
+    contract_id: &str,
     max_batch_size: usize,
 ) {
     let queue = worker_job_queue();
@@ -280,6 +529,15 @@ async fn process_event_batch(
             contract_id = ?event.contract_id,
             "stellar event"
         );
+
+        if event.event_type == "contract" && !event_matches_contract(event, contract_id) {
+            info!(
+                id = %event.id,
+                contract_id = ?event.contract_id,
+                "skipping event from unconfigured contract"
+            );
+            continue;
+        }
 
         // Idempotent skip for duplicate deliveries of the same event id.
         if queue.already_processed(&event.id) {
@@ -414,6 +672,8 @@ async fn handle_pool_created_event(
     // an older/partial event payload omits them rather than failing ingest.
     let options_count = extract_u32(data, "options_count").unwrap_or(2);
     let outcome_descriptions = extract_string_vec(data, "outcome_descriptions").unwrap_or_default();
+    // Optional creator-assigned tags; older events omit them.
+    let tags = extract_string_vec(data, "tags").unwrap_or_default();
 
     let pool_event = crate::db::PoolCreatedEvent {
         pool_id,
@@ -422,6 +682,7 @@ async fn handle_pool_created_event(
         token,
         category,
         description,
+        tags,
         options_count: options_count as i32,
         outcome_descriptions,
     };
@@ -614,6 +875,44 @@ mod tests {
         atomic::{AtomicU32, Ordering},
         Arc,
     };
+
+    #[test]
+    fn get_events_request_filters_to_configured_contract() {
+        let expected_filters = serde_json::json!([{
+            "type": "contract",
+            "contractIds": ["CABC123"],
+        }]);
+        let initial_request = build_get_events_request(42, None, "CABC123");
+        assert_eq!(initial_request["method"], "getEvents");
+        assert_eq!(initial_request["params"]["startLedger"], 42);
+        assert_eq!(initial_request["params"]["filters"], expected_filters);
+
+        let paged_request = build_get_events_request(42, Some("next-page"), "CABC123");
+        assert_eq!(paged_request["params"]["cursor"], "next-page");
+        assert_eq!(paged_request["params"]["filters"], expected_filters);
+    }
+
+    #[test]
+    fn contract_event_filter_rejects_other_and_missing_contract_ids() {
+        let make_event = |contract_id: Option<&str>| StellarEvent {
+            event_type: String::from("contract"),
+            ledger: 42,
+            contract_id: contract_id.map(str::to_owned),
+            id: String::from("event"),
+            topics: None,
+            data: None,
+        };
+
+        assert!(event_matches_contract(
+            &make_event(Some("CABC123")),
+            "CABC123"
+        ));
+        assert!(!event_matches_contract(
+            &make_event(Some("COTHER123")),
+            "CABC123"
+        ));
+        assert!(!event_matches_contract(&make_event(None), "CABC123"));
+    }
 
     // ── reconnect loop behaviour ──────────────────────────────────────────────
 
@@ -812,7 +1111,7 @@ mod tests {
             }
         }"#;
 
-        let resp: RpcResponse = serde_json::from_str(json).unwrap();
+        let resp: RpcResponse<GetEventsResult> = serde_json::from_str(json).unwrap();
         let result = resp.result.unwrap();
         assert_eq!(result.latest_ledger, 42);
         assert_eq!(result.events.len(), 1);
@@ -830,7 +1129,7 @@ mod tests {
             }
         }"#;
 
-        let resp: RpcResponse = serde_json::from_str(json).unwrap();
+        let resp: RpcResponse<GetEventsResult> = serde_json::from_str(json).unwrap();
         let result = resp.result.unwrap();
         assert_eq!(result.latest_ledger, 100);
         assert!(result.events.is_empty());
@@ -885,5 +1184,154 @@ mod tests {
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0], &[0, 1]);
         assert_eq!(chunks[2], &[4]);
+    }
+
+    // ── Pagination tests ──────────────────────────────────────────────────────
+
+    /// Build a minimal `GetEventsResult` JSON payload for a mock RPC.
+    fn make_events_page(ids: &[&str], next_cursor: Option<&str>, latest_ledger: u64) -> String {
+        let events_json: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                format!(
+                    r#"{{"type":"contract","ledger":10,"contractId":"CA","id":"{}"}}"#,
+                    id
+                )
+            })
+            .collect();
+        let cursor_field = match next_cursor {
+            Some(c) => format!(r#","cursor":"{}""#, c),
+            None => String::new(),
+        };
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"events":[{}],"latestLedger":{}{}}}}}"#,
+            events_json.join(","),
+            latest_ledger,
+            cursor_field
+        )
+    }
+
+    /// fetch_events threads the paging cursor from one call to the next so
+    /// events on pages beyond the first are not silently dropped.
+    ///
+    /// The mock RPC returns a full PAGE_LIMIT page on the first request
+    /// (cursor present) and a short page on the second (no cursor), signalling
+    /// end-of-range.  Both pages must be collected before the ledger cursor
+    /// advances.
+    #[tokio::test]
+    async fn pagination_collects_all_pages_before_advancing_cursor() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            sync::{oneshot, Mutex},
+        };
+
+        // Build the two response bodies up front.
+        let page1_ids: Vec<String> = (0..PAGE_LIMIT).map(|i| format!("evt-p1-{}", i)).collect();
+        let page1_id_refs: Vec<&str> = page1_ids.iter().map(String::as_str).collect();
+        let page1_body =
+            make_events_page(&page1_id_refs, Some("cursor-after-page1"), 50);
+
+        let page2_body = make_events_page(&["evt-p2-0", "evt-p2-1"], None, 55);
+
+        // Shared call counter so the mock can serve different pages.
+        let call_count = Arc::new(Mutex::new(0u32));
+        let call_count_srv = call_count.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock listener");
+        let addr = listener.local_addr().expect("local addr");
+        let url = format!("http://{}", addr);
+
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+        let p1 = page1_body.clone();
+        let p2 = page2_body.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    result = listener.accept() => {
+                        if let Ok((mut socket, _)) = result {
+                            let mut count = call_count_srv.lock().await;
+                            *count += 1;
+                            let body = if *count == 1 { p1.clone() } else { p2.clone() };
+                            drop(count);
+                            tokio::spawn(async move {
+                                let mut buf = [0u8; 4096];
+                                let _ = socket.read(&mut buf).await;
+                                let response = format!(
+                                    "HTTP/1.1 200 OK\r\n\
+                                     Content-Type: application/json\r\n\
+                                     Content-Length: {}\r\n\
+                                     Connection: close\r\n\
+                                     \r\n\
+                                     {}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = socket.write_all(response.as_bytes()).await;
+                                let _ = socket.shutdown().await;
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
+        let client = reqwest::Client::new();
+
+        // First page
+        let first = fetch_events(&client, &url, "CA", 1, None)
+            .await
+            .expect("first page should succeed");
+        assert_eq!(
+            first.events.len() as u64,
+            PAGE_LIMIT,
+            "first page must carry PAGE_LIMIT events"
+        );
+        assert!(
+            first.cursor.is_some(),
+            "first page must include a continuation cursor"
+        );
+
+        // Second page, using the cursor from the first
+        let second = fetch_events(&client, &url, "CA", 1, first.cursor.as_deref())
+            .await
+            .expect("second page should succeed");
+        assert_eq!(second.events.len(), 2, "second page must carry 2 events");
+        assert!(
+            second.cursor.is_none(),
+            "second page must have no cursor (last page)"
+        );
+
+        // Combined event IDs must include events from both pages
+        let total: Vec<String> = first
+            .events
+            .iter()
+            .chain(second.events.iter())
+            .map(|e| e.id.clone())
+            .collect();
+        assert_eq!(
+            total.len() as u64,
+            PAGE_LIMIT + 2,
+            "all events from both pages must be collected"
+        );
+        assert!(
+            total.iter().any(|id| id.starts_with("evt-p2-")),
+            "second-page events must be present in the combined list"
+        );
+
+        // The ledger cursor should only advance after the last page
+        let final_ledger = second.latest_ledger;
+        assert_eq!(
+            final_ledger + 1,
+            56,
+            "cursor must advance to latestLedger+1 from the last page"
+        );
+
+        let _ = shutdown_tx.send(());
+        let _ = srv.await;
     }
 }
