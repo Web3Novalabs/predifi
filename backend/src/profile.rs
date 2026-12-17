@@ -22,12 +22,18 @@ pub struct ProfileStats {
     pub pending: i64,
     /// Win rate as a percentage of *settled* predictions (0.0 when none are settled yet).
     pub win_rate: f64,
+    /// Win-to-loss ratio (`wins / losses`), or `None` when the user has 0 losses.
+    pub win_loss_ratio: Option<f64>,
     /// Total amount staked across all predictions.
     pub total_staked: i64,
     /// Total amount paid out for claimed winning predictions.
     pub total_earnings: i64,
     /// Number of distinct pools with an active position.
     pub active_positions: i64,
+    /// Number of winning predictions eligible to be claimed right now.
+    pub claimable_count: i64,
+    /// Total staked amount across claimable winning predictions.
+    pub claimable_amount: i64,
 }
 
 #[derive(FromRow)]
@@ -39,6 +45,8 @@ struct ProfileStatsRow {
     total_staked: i64,
     total_earnings: i64,
     active_positions: i64,
+    claimable_count: i64,
+    claimable_amount: i64,
 }
 
 /// Fetch aggregate prediction stats (wins/losses/earnings/active positions) for `address`.
@@ -60,7 +68,31 @@ pub async fn get_profile_stats(pool: &PgPool, address: &str) -> Result<ProfileSt
                 COUNT(*) FILTER (WHERE pl.state <> 'settled')::BIGINT AS pending,
                 COALESCE(SUM(p.amount), 0)::BIGINT AS total_staked,
                 COALESCE(SUM(p.claimed_amount) FILTER (WHERE p.claimed), 0)::BIGINT AS total_earnings,
-                COUNT(DISTINCT p.pool_id) FILTER (WHERE pl.state = 'active')::BIGINT AS active_positions
+                COUNT(DISTINCT p.pool_id) FILTER (WHERE pl.state = 'active')::BIGINT AS active_positions,
+                COUNT(*) FILTER (
+                    WHERE pl.state = 'settled'
+                      AND pl.result IS NOT NULL
+                      AND pl.result ~ '^\d+$'
+                      AND pl.result::int = p.outcome
+                      AND NOT p.claimed
+                      AND NOT COALESCE(
+                          pl.resolved_at IS NOT NULL
+                          AND pl.resolved_at + (pl.claim_window_seconds || ' seconds')::interval < NOW(),
+                          FALSE
+                      )
+                )::BIGINT AS claimable_count,
+                COALESCE(SUM(p.amount) FILTER (
+                    WHERE pl.state = 'settled'
+                      AND pl.result IS NOT NULL
+                      AND pl.result ~ '^\d+$'
+                      AND pl.result::int = p.outcome
+                      AND NOT p.claimed
+                      AND NOT COALESCE(
+                          pl.resolved_at IS NOT NULL
+                          AND pl.resolved_at + (pl.claim_window_seconds || ' seconds')::interval < NOW(),
+                          FALSE
+                      )
+                ), 0)::BIGINT AS claimable_amount
             FROM predictions p
             JOIN pools pl ON pl.pool_id = p.pool_id
             WHERE p.user_address = $1
@@ -77,6 +109,11 @@ pub async fn get_profile_stats(pool: &PgPool, address: &str) -> Result<ProfileSt
     } else {
         0.0
     };
+    let win_loss_ratio = if row.losses > 0 {
+        Some(row.wins as f64 / row.losses as f64)
+    } else {
+        None
+    };
 
     Ok(ProfileStats {
         total_predictions: row.total_predictions,
@@ -84,9 +121,12 @@ pub async fn get_profile_stats(pool: &PgPool, address: &str) -> Result<ProfileSt
         losses: row.losses,
         pending: row.pending,
         win_rate,
+        win_loss_ratio,
         total_staked: row.total_staked,
         total_earnings: row.total_earnings,
         active_positions: row.active_positions,
+        claimable_count: row.claimable_count,
+        claimable_amount: row.claimable_amount,
     })
 }
 
@@ -99,6 +139,14 @@ pub struct ClaimStatusRow {
     pub pool_id: i64,
     /// Display name of the pool.
     pub pool_name: String,
+    /// Category of the pool.
+    pub pool_category: String,
+    /// Token identifier of the pool.
+    pub pool_token: String,
+    /// Total amount staked across the entire pool.
+    pub pool_total_stake: i64,
+    /// Pool closing timestamp.
+    pub pool_end_time: DateTime<Utc>,
     /// Selected outcome index.
     pub outcome: i32,
     /// Amount staked on the prediction.
@@ -113,10 +161,14 @@ pub struct ClaimStatusRow {
     pub claimed: bool,
     /// Amount paid for the claim.
     pub claimed_amount: i64,
+    /// Timestamp when the claim was recorded, if claimed.
+    pub claimed_at: Option<DateTime<Utc>>,
     /// End of the pool's claim window, when resolved.
     pub claim_window_expires_at: Option<DateTime<Utc>>,
     /// Whether the claim window has expired.
     pub claim_expired: bool,
+    /// Timestamp when the prediction was placed.
+    pub created_at: DateTime<Utc>,
 }
 
 /// Fetch claim status for every prediction `address` has made, newest first.
@@ -132,6 +184,10 @@ pub async fn get_user_claim_status(
                 p.id AS prediction_id,
                 p.pool_id,
                 pl.name AS pool_name,
+                pl.category AS pool_category,
+                pl.token AS pool_token,
+                pl.total_stake AS pool_total_stake,
+                pl.end_time AS pool_end_time,
                 p.outcome,
                 p.amount,
                 pl.state AS pool_state,
@@ -143,12 +199,14 @@ pub async fn get_user_claim_status(
                 END AS is_winner,
                 p.claimed,
                 p.claimed_amount::BIGINT AS claimed_amount,
+                p.claimed_at,
                 (pl.resolved_at + (pl.claim_window_seconds || ' seconds')::interval) AS claim_window_expires_at,
                 COALESCE(
                     pl.resolved_at IS NOT NULL
                         AND pl.resolved_at + (pl.claim_window_seconds || ' seconds')::interval < NOW(),
                     FALSE
-                ) AS claim_expired
+                ) AS claim_expired,
+                p.created_at
             FROM predictions p
             JOIN pools pl ON pl.pool_id = p.pool_id
             WHERE p.user_address = $1
@@ -172,6 +230,10 @@ pub struct PerformancePoint {
     pub earnings: i64,
     /// Number of predictions placed during the day.
     pub predictions: i64,
+    /// Number of winning predictions placed during the day.
+    pub wins: i64,
+    /// Number of losing predictions placed during the day.
+    pub losses: i64,
 }
 
 /// Daily staking/earnings activity for `address`, oldest first — the raw
@@ -188,8 +250,17 @@ pub async fn get_performance_over_time(
                 date_trunc('day', p.created_at) AS day,
                 COALESCE(SUM(p.amount), 0)::BIGINT AS staked,
                 COALESCE(SUM(p.claimed_amount) FILTER (WHERE p.claimed), 0)::BIGINT AS earnings,
-                COUNT(*)::BIGINT AS predictions
+                COUNT(*)::BIGINT AS predictions,
+                COUNT(*) FILTER (
+                    WHERE pl.state = 'settled' AND pl.result IS NOT NULL
+                      AND pl.result ~ '^\d+$' AND pl.result::int = p.outcome
+                )::BIGINT AS wins,
+                COUNT(*) FILTER (
+                    WHERE pl.state = 'settled' AND pl.result IS NOT NULL
+                      AND pl.result ~ '^\d+$' AND pl.result::int <> p.outcome
+                )::BIGINT AS losses
             FROM predictions p
+            JOIN pools pl ON pl.pool_id = p.pool_id
             WHERE p.user_address = $1
             GROUP BY 1
             ORDER BY 1
@@ -281,6 +352,8 @@ mod tests {
             total_staked: 300,
             total_earnings: 0,
             active_positions: 3,
+            claimable_count: 0,
+            claimable_amount: 0,
         };
         let settled = row.wins + row.losses;
         let win_rate = if settled > 0 {
