@@ -13,9 +13,9 @@ import {
 } from "lucide-react";
 
 export interface WalletDropdownProps {
-  /** Connected wallet address. If null, copy/explorer actions are disabled. */
+ 
   address: string | null;
-  /** Base URL used to build the explorer link. Defaults to Etherscan-style URL. */
+  
   explorerBaseUrl?: string;
   /** Called when user clicks Disconnect Wallet. */
   onDisconnect: () => void;
