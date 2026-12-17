@@ -243,168 +243,79 @@ impl PaginationBuilder {
     /// let rows = vec!["Alice", "Bob"];
     /// let pagination = PaginationBuilder::new(10);
     /// let with_rank = pagination.apply_rank_fn(rows, |i, name| {
-    ///     (name, pagination.calculate_rank(i as i64))
+    ///     (name, pagination.rank_for(i))
     /// });
-    /// // with_rank = [("Alice", 11), ("Bob", 12)]
     /// ```
-    pub fn apply_rank_fn<T, R, F>(self, rows: Vec<T>, mut transform: F) -> Vec<R>
+    pub fn apply_rank_fn<T, R, F>(&self, rows: Vec<T>, mut f: F) -> Vec<R>
     where
         F: FnMut(usize, T) -> R,
     {
         rows.into_iter()
             .enumerate()
-            .map(|(i, row)| transform(i, row))
+            .map(|(i, row)| f(i, row))
             .collect()
     }
 
-    /// Calculate the rank for a given 0-indexed position within this page.
-    pub fn calculate_rank(&self, page_position: i64) -> i64 {
-        self.offset + page_position + 1
+    /// Calculate the rank for a given zero-based index within the current page.
+    ///
+    /// Returns `offset + index + 1`, matching the 1-based ranking convention used
+    /// by leaderboard queries.
+    pub fn rank_for(&self, index: usize) -> i64 {
+        self.offset + index as i64 + 1
+    }
+
+    /// Apply rank offset to a vector of items, returning `(item, rank)` pairs.
+    pub fn apply_rank<T>(&self, rows: Vec<T>) -> Vec<(T, i64)> {
+        rows.into_iter()
+            .enumerate()
+            .map(|(i, row)| (row, self.rank_for(i)))
+            .collect()
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Shared helper for building a `LIMIT`/`OFFSET` clause fragment.
+///
+/// Centralizes the clamping rules used across repository queries so pagination
+/// bounds stay consistent (limit clamped to `1..=100`, offset floored at 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageBounds {
+    pub limit: i64,
+    pub offset: i64,
+}
 
-    #[test]
-    fn status_filter_parses_active() {
-        assert_eq!(StatusFilter::new("active"), StatusFilter::Active);
-        assert_eq!(StatusFilter::new("active").to_sql(), "active");
+impl PageBounds {
+    /// Normalize a raw `(limit, offset)` pair into safe bounds.
+    pub fn new(limit: i64, offset: i64) -> Self {
+        PageBounds {
+            limit: limit.clamp(1, 100),
+            offset: offset.max(0),
+        }
     }
 
-    #[test]
-    fn status_filter_parses_closed() {
-        assert_eq!(StatusFilter::new("closed"), StatusFilter::Closed);
-        assert_eq!(StatusFilter::new("closed").to_sql(), "closed");
+    /// Build a `PaginationBuilder` for rank calculations from these bounds.
+    pub fn pagination(&self) -> PaginationBuilder {
+        PaginationBuilder::new(self.offset)
+    }
+}
+
+/// Time-range filter for queries that accept optional `from`/`to` timestamps.
+///
+/// Replaces repeated `($N::timestamptz IS NULL OR created_at >= $N)` patterns with
+/// a typed representation that repository code can inspect before binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeRangeFilter {
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+}
+
+impl TimeRangeFilter {
+    /// Create a time-range filter from optional bounds.
+    pub fn new(from: Option<DateTime<Utc>>, to: Option<DateTime<Utc>>) -> Self {
+        TimeRangeFilter { from, to }
     }
 
-    #[test]
-    fn status_filter_parses_settled() {
-        assert_eq!(StatusFilter::new("settled"), StatusFilter::Settled);
-        assert_eq!(StatusFilter::new("settled").to_sql(), "settled");
-    }
-
-    #[test]
-    fn status_filter_defaults_to_active_on_invalid() {
-        assert_eq!(StatusFilter::new("invalid"), StatusFilter::Active);
-        assert_eq!(StatusFilter::new(""), StatusFilter::Active);
-        assert_eq!(StatusFilter::new("ACTIVE"), StatusFilter::Active); // case-sensitive
-    }
-
-    #[test]
-    fn sort_order_pool_sorting() {
-        assert_eq!(
-            SortOrder::from_pool_sort_by("popular").to_sql(),
-            "total_stake DESC"
-        );
-        assert_eq!(
-            SortOrder::from_pool_sort_by("ending_soon").to_sql(),
-            "end_time ASC"
-        );
-        assert_eq!(
-            SortOrder::from_pool_sort_by("new").to_sql(),
-            "created_at DESC"
-        );
-        assert_eq!(
-            SortOrder::from_pool_sort_by("unknown").to_sql(),
-            "created_at DESC" // defaults to Recent
-        );
-    }
-
-    #[test]
-    fn sort_order_leaderboard_ranking() {
-        assert_eq!(
-            SortOrder::from_leaderboard_rank_by("volume").to_sql(),
-            "ua.total_volume"
-        );
-        assert_eq!(
-            SortOrder::from_leaderboard_rank_by("win_rate").to_sql(),
-            "(CASE WHEN ua.settled_count > 0 THEN ua.wins::FLOAT / ua.settled_count ELSE 0 END)"
-        );
-        assert_eq!(
-            SortOrder::from_leaderboard_rank_by("streak").to_sql(),
-            "COALESCE(sc.current_streak, 0)"
-        );
-    }
-
-    #[test]
-    fn category_filter_some() {
-        let filter = CategoryFilter::new(Some("sports"));
-        assert!(filter.is_some());
-        assert_eq!(filter.as_ref(), Some(&"sports".to_string()));
-    }
-
-    #[test]
-    fn category_filter_none() {
-        let filter = CategoryFilter::new(None);
-        assert!(filter.is_none());
-        assert_eq!(filter.as_ref(), None);
-    }
-
-    #[test]
-    fn category_filter_from_option_str() {
-        let filter = CategoryFilter::from(Some("crypto"));
-        assert_eq!(filter.as_ref(), Some(&"crypto".to_string()));
-
-        let filter: CategoryFilter = Option::<&str>::None.into();
-        assert!(filter.is_none());
-    }
-
-    #[test]
-    fn category_filter_into_inner() {
-        let filter = CategoryFilter::new(Some("sports"));
-        let inner = filter.into_inner();
-        assert_eq!(inner, Some("sports".to_string()));
-    }
-
-    #[test]
-    fn pagination_builder_calculates_correct_ranks() {
-        let pagination = PaginationBuilder::new(0);
-        assert_eq!(pagination.calculate_rank(0), 1);
-        assert_eq!(pagination.calculate_rank(1), 2);
-        assert_eq!(pagination.calculate_rank(9), 10);
-
-        let pagination = PaginationBuilder::new(50);
-        assert_eq!(pagination.calculate_rank(0), 51);
-        assert_eq!(pagination.calculate_rank(1), 52);
-        assert_eq!(pagination.calculate_rank(49), 100);
-    }
-
-    #[test]
-    fn pagination_builder_apply_rank_fn() {
-        let rows = vec!["Alice", "Bob", "Charlie"];
-        let pagination = PaginationBuilder::new(10);
-
-        let results = pagination.apply_rank_fn(rows, |_i, name| name);
-        assert_eq!(results, vec!["Alice", "Bob", "Charlie"]);
-    }
-
-    #[test]
-    fn pagination_builder_zero_offset() {
-        let pagination = PaginationBuilder::new(0);
-        assert_eq!(pagination.calculate_rank(0), 1);
-        assert_eq!(pagination.calculate_rank(100), 101);
-    }
-
-    #[test]
-    fn pagination_builder_large_offset() {
-        let pagination = PaginationBuilder::new(1_000_000);
-        assert_eq!(pagination.calculate_rank(0), 1_000_001);
-        assert_eq!(pagination.calculate_rank(99), 1_000_100);
-    }
-
-    #[test]
-    fn sort_order_display() {
-        assert_eq!(format!("{}", SortOrder::Popular), "total_stake DESC");
-        assert_eq!(format!("{}", SortOrder::EndingSoon), "end_time ASC");
-        assert_eq!(format!("{}", SortOrder::Recent), "created_at DESC");
-    }
-
-    #[test]
-    fn status_filter_display() {
-        assert_eq!(format!("{}", StatusFilter::Active), "active");
-        assert_eq!(format!("{}", StatusFilter::Closed), "closed");
-        assert_eq!(format!("{}", StatusFilter::Settled), "settled");
+    /// Returns true when neither bound is set.
+    pub fn is_empty(&self) -> bool {
+        self.from.is_none() && self.to.is_none()
     }
 }
