@@ -269,7 +269,49 @@ where
     }
 
     Err(PoolCreationError {
-        last_error: last_error.unwrap_or(sqlx::Error::PoolClosed),
+        last_error: last_error.unwrap_or(sqlx::Error::PoolTimedOut),
         attempts: max_attempts,
     })
+}
+
+// ── Connection pool metrics ───────────────────────────────────────────────────
+
+/// Snapshot of connection pool utilisation, suitable for periodic metrics
+/// reporting. All values are cheap to read from the underlying `PgPool`.
+#[derive(Debug, Clone, Copy)]
+pub struct PoolMetricsSnapshot {
+    /// Configured maximum number of connections in the pool.
+    pub max_connections: u32,
+    /// Number of connections currently checked out by callers.
+    pub active_connections: u32,
+    /// Number of idle connections available for reuse.
+    pub idle_connections: u32,
+    /// Total number of connections currently open (active + idle).
+    pub size: u32,
+}
+
+/// Capture a point-in-time snapshot of connection pool utilisation.
+pub fn pool_metrics_snapshot(pool: &PgPool) -> PoolMetricsSnapshot {
+    let size = pool.size();
+    let idle = pool.num_idle() as u32;
+    PoolMetricsSnapshot {
+        max_connections: pool.options().get_max_connections(),
+        active_connections: size.saturating_sub(idle),
+        idle_connections: idle,
+        size,
+    }
+}
+
+/// Emit the current connection pool metrics to the tracing log. Intended to be
+/// called periodically (e.g. from a background task) so operators can observe
+/// pool saturation and idle capacity.
+pub fn record_pool_metrics(pool: &PgPool) {
+    let snapshot = pool_metrics_snapshot(pool);
+    info!(
+        max_connections = snapshot.max_connections,
+        active_connections = snapshot.active_connections,
+        idle_connections = snapshot.idle_connections,
+        pool_size = snapshot.size,
+        "database connection pool metrics"
+    );
 }

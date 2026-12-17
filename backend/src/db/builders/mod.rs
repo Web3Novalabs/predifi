@@ -273,3 +273,79 @@ impl PaginationBuilder {
     /// let rows = vec!["Alice", "Bob"];
     /// let pagination = PaginationBuilder::new(10);
     /// let with_rank = pagination.apply_rank_fn(rows, |i, name| {
+    ///     (name, pagination.rank_for(i))
+    /// });
+    /// ```
+    pub fn apply_rank_fn<T, R, F>(&self, rows: Vec<T>, mut f: F) -> Vec<R>
+    where
+        F: FnMut(usize, T) -> R,
+    {
+        rows.into_iter()
+            .enumerate()
+            .map(|(i, row)| f(i, row))
+            .collect()
+    }
+
+    /// Calculate the rank for a given zero-based index within the current page.
+    ///
+    /// Returns `offset + index + 1`, matching the 1-based ranking convention used
+    /// by leaderboard queries.
+    pub fn rank_for(&self, index: usize) -> i64 {
+        self.offset + index as i64 + 1
+    }
+
+    /// Apply rank offset to a vector of items, returning `(item, rank)` pairs.
+    pub fn apply_rank<T>(&self, rows: Vec<T>) -> Vec<(T, i64)> {
+        rows.into_iter()
+            .enumerate()
+            .map(|(i, row)| (row, self.rank_for(i)))
+            .collect()
+    }
+}
+
+/// Shared helper for building a `LIMIT`/`OFFSET` clause fragment.
+///
+/// Centralizes the clamping rules used across repository queries so pagination
+/// bounds stay consistent (limit clamped to `1..=100`, offset floored at 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageBounds {
+    pub limit: i64,
+    pub offset: i64,
+}
+
+impl PageBounds {
+    /// Normalize a raw `(limit, offset)` pair into safe bounds.
+    pub fn new(limit: i64, offset: i64) -> Self {
+        PageBounds {
+            limit: limit.clamp(1, 100),
+            offset: offset.max(0),
+        }
+    }
+
+    /// Build a `PaginationBuilder` for rank calculations from these bounds.
+    pub fn pagination(&self) -> PaginationBuilder {
+        PaginationBuilder::new(self.offset)
+    }
+}
+
+/// Time-range filter for queries that accept optional `from`/`to` timestamps.
+///
+/// Replaces repeated `($N::timestamptz IS NULL OR created_at >= $N)` patterns with
+/// a typed representation that repository code can inspect before binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeRangeFilter {
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+}
+
+impl TimeRangeFilter {
+    /// Create a time-range filter from optional bounds.
+    pub fn new(from: Option<DateTime<Utc>>, to: Option<DateTime<Utc>>) -> Self {
+        TimeRangeFilter { from, to }
+    }
+
+    /// Returns true when neither bound is set.
+    pub fn is_empty(&self) -> bool {
+        self.from.is_none() && self.to.is_none()
+    }
+}
