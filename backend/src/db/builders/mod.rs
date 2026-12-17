@@ -13,6 +13,19 @@
 //!
 //! Each builder is opt-in and used by the repository functions that benefit from
 //! the abstraction. This keeps queries readable while eliminating boilerplate.
+//!
+//! # SQL Injection Safety
+//!
+//! All builders in this module are designed to be safe against SQL injection:
+//! - `StatusFilter` and `SortOrder` only ever render fixed, hard-coded string
+//!   literals from a closed set of variants. User input is validated against an
+//!   allow-list and invalid values fall back to a safe default, so no user
+//!   controlled text can ever reach a query.
+//! - `CategoryFilter` never renders SQL itself; it only carries an optional
+//!   value that callers must bind as a query parameter (e.g. `$N`), never
+//!   interpolate into the query string.
+//! - `PaginationBuilder` only performs arithmetic on numeric offsets; callers
+//!   must still bind `offset`/`limit` as query parameters.
 
 use chrono::{DateTime, Utc};
 
@@ -52,6 +65,9 @@ impl StatusFilter {
     }
 
     /// Render this status as a SQL string literal (without quotes).
+    ///
+    /// The returned value is always one of the fixed literals above, never
+    /// user-controlled input, so it is safe to embed in a query.
     pub fn to_sql(&self) -> &'static str {
         match self {
             StatusFilter::Active => "active",
@@ -118,6 +134,9 @@ impl SortOrder {
     }
 
     /// Render this sort order as a SQL ORDER BY clause fragment (without ORDER BY keyword).
+    ///
+    /// The returned value is always one of the fixed fragments above, never
+    /// user-controlled input, so it is safe to embed in a query.
     pub fn to_sql(&self) -> &'static str {
         match self {
             SortOrder::Popular => "total_stake DESC",
@@ -143,6 +162,12 @@ impl std::fmt::Display for SortOrder {
 /// Eliminates boilerplate `($N::text IS NULL OR category = $N)` patterns by
 /// providing a typed representation that can be checked directly in query
 /// building code.
+///
+/// # SQL Injection Safety
+///
+/// This type intentionally does **not** implement `to_sql` or any rendering
+/// method. The contained string is user-controlled and must always be bound as
+/// a query parameter (e.g. `$N`), never interpolated into the query text.
 ///
 /// # Examples
 ///
@@ -201,6 +226,11 @@ impl From<Option<String>> for CategoryFilter {
 /// Eliminates boilerplate `offset + i as i64 + 1` rank calculation that appears
 /// in multiple leaderboard and ranking functions. Provides a clean API for
 /// transforming rows into ranked results.
+///
+/// # SQL Injection Safety
+///
+/// This builder only performs arithmetic on numeric offsets. Callers must still
+/// bind `offset` and `limit` as query parameters rather than interpolating them.
 ///
 /// # Examples
 ///

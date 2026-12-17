@@ -162,7 +162,11 @@ pub async fn create_pool(config: &Config) -> Result<PgPool, PoolCreationError> {
             .idle_timeout(Duration::from_secs(config.db_idle_timeout_secs))
             .after_connect(move |conn, _meta| {
                 Box::pin(async move {
-                    sqlx::query(&format!("SET statement_timeout = {}", statement_timeout_ms))
+                    // Parameterize the statement timeout instead of interpolating
+                    // it into the SQL string, so no value is ever concatenated
+                    // into a query (SQL injection audit, issue #2190).
+                    sqlx::query("SET statement_timeout = $1")
+                        .bind(statement_timeout_ms as i64)
                         .execute(conn)
                         .await?;
                     Ok(())
@@ -252,6 +256,12 @@ where
                         sleep(Duration::from_millis(delay_ms)).await;
                     }
                 } else {
+                    error!(
+                        attempt,
+                        max_attempts,
+                        error = %err,
+                        "database connection failed after all retries"
+                    );
                     last_error = Some(err);
                 }
             }

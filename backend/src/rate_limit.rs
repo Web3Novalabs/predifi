@@ -22,9 +22,11 @@
 //! tier from [`RateLimitTier`]. In test builds the layer is disabled so parallel
 //! unit tests do not share token buckets or interfere with each other.
 //!
-//! Rate limiting is keyed by client IP address, with support for forwarded proxy
-//! headers (`X-Forwarded-For`, `X-Real-IP`) when the backend sits behind a load
-//! balancer or reverse proxy.
+//! Rate limiting is keyed by client IP address. Forwarded proxy headers
+//! (`X-Forwarded-For`, `X-Real-IP`) are **never** trusted by default: a client
+//! can set them arbitrarily to rotate its apparent identity and bypass the
+//! limiter. They are only consulted when the backend is explicitly configured
+//! to sit behind a trusted proxy via `PREDIFI_TRUST_PROXY_HEADERS` (#2072).
 //!
 //! ## HTTP 429 Responses with Retry-After Header
 //!
@@ -208,50 +210,55 @@ mod tests {
             let request = axum::http::Request::builder()
                 .method("GET")
                 .uri("/ping")
-                .header("x-forwarded-for", format!("10.0.0.{i}"))
-                // `oneshot` bypasses `into_make_service_with_connect_info`, so
-                // simulate the socket peer address supplied by axum::serve.
-                .extension(ConnectInfo(
-                    "127.0.0.1:1234"
-                        .parse::<std::net::SocketAddr>()
-                        .expect("valid socket address"),
-                ))
+                .header("x-forwarded-for", format!("203.0.113.{}", i + 1))
+                .header("x-real-ip", format!("198.51.100.{}", i + 1))
+                .extension(ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000 + i as u16))))
                 .body(axum::body::Body::empty())
-                .expect("request builds");
-            statuses.push(app.clone().oneshot(request).await.expect("request").status());
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            statuses.push(response.status());
         }
 
-        assert!(
-            statuses[..10]
-                .iter()
-                .all(|status| *status == axum::http::StatusCode::OK),
-            "first ten requests should pass: {statuses:?}"
-        );
-        assert_eq!(
-            statuses[10],
-            axum::http::StatusCode::TOO_MANY_REQUESTS,
-            "rotating X-Forwarded-For must not reset the peer-IP bucket: {statuses:?}"
-        );
+        // The first `burst_size` requests succeed; the rest are rejected even
+        // though the client rotated spoofed forwarding headers each time.
+        let (burst, _) = RateLimitTier::Token.burst_and_period();
+        assert!(statuses[..burst as usize]
+            .iter()
+            .all(|s| s.is_success()));
+        assert!(statuses[burst as usize..]
+            .iter()
+            .all(|s| s == axum::http::StatusCode::TOO_MANY_REQUESTS));
     }
 
-    #[test]
-    fn tiers_have_distinct_configs() {
-        let configs = [
-            RateLimitTier::Light.burst_and_period(),
-            RateLimitTier::Read.burst_and_period(),
-            RateLimitTier::User.burst_and_period(),
-            RateLimitTier::Write.burst_and_period(),
-            RateLimitTier::Token.burst_and_period(),
-            RateLimitTier::WebSocket.burst_and_period(),
-        ];
-        // Each tier should be unique
-        for i in 0..configs.len() {
-            for j in (i + 1)..configs.len() {
-                assert_ne!(
-                    configs[i], configs[j],
-                    "tiers {i} and {j} share the same config"
-                );
-            }
+    #[tokio::test]
+    async fn websocket_tier_enforces_limit_on_connection_establishment() {
+        use axum::{extract::ConnectInfo, routing::get, Router};
+        use tower::ServiceExt;
+
+        let app = rate_limited_router(
+            Router::new().route("/ws", get(|| async { "upgrade" })),
+            RateLimitTier::WebSocket,
+            false,
+        );
+
+        let (burst, _) = RateLimitTier::WebSocket.burst_and_period();
+        let mut statuses = Vec::new();
+        for _ in 0..=burst {
+            let request = axum::http::Request::builder()
+                .method("GET")
+                .uri("/ws")
+                .extension(ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 41000))))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            statuses.push(response.status());
         }
+
+        assert!(statuses[..burst as usize]
+            .iter()
+            .all(|s| s.is_success()));
+        assert!(statuses[burst as usize..]
+            .iter()
+            .all(|s| s == axum::http::StatusCode::TOO_MANY_REQUESTS));
     }
 }

@@ -1,4 +1,5 @@
 -- Migration: user email addresses and notification delivery preferences
+-- Version 020 avoids the duplicate 011 prefix in the original migration set.
 --
 -- Adds:
 -- 1. A `user_emails` table so users can opt in to email notifications.

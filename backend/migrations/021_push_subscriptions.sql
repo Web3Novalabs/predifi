@@ -1,4 +1,5 @@
 -- Migration: push notification subscriptions (#1929 follow-up)
+-- Version 021 avoids the duplicate 016 prefix in the original migration set.
 --
 -- Stores device / browser push tokens per wallet so the notification sweep can
 -- deliver alerts over the `push` channel (already allowed by

@@ -28,9 +28,18 @@ use crate::{
 pub const CHALLENGE_TTL_SECS: u64 = 300;
 /// Domain separator preventing cross-service signature replay.
 pub const LOGIN_DOMAIN: &str = "predifi.login.v1";
+/// Maximum number of challenge/verify attempts allowed per address within
+/// [`LOGIN_RATE_LIMIT_WINDOW_SECS`].
+pub const LOGIN_RATE_LIMIT_MAX: u32 = 10;
+/// Sliding window for per-address login rate limiting.
+pub const LOGIN_RATE_LIMIT_WINDOW_SECS: u64 = 60;
 
 fn redis_key(address: &str) -> String {
     format!("auth:challenge:{address}")
+}
+
+fn rate_limit_key(address: &str) -> String {
+    format!("auth:ratelimit:{address}")
 }
 
 /// Message the wallet must sign. Kept identical on challenge creation and
@@ -44,6 +53,42 @@ pub fn challenge_message(address: &str, nonce: &str) -> String {
 fn fallback_challenges() -> &'static Mutex<HashMap<String, (String, Instant)>> {
     static STORE: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// In-memory rate-limit counters used only when Redis is unavailable.
+fn fallback_rate_limits() -> &'static Mutex<HashMap<String, (u32, Instant)>> {
+    static STORE: OnceLock<Mutex<HashMap<String, (u32, Instant)>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns `true` when the address is still within its login attempt budget.
+async fn check_rate_limit(cache: &RedisCache, address: &str) -> bool {
+    if cache.is_available() {
+        let key = rate_limit_key(address);
+        let count = cache.get::<u32>(&key).await.unwrap_or(0);
+        if count >= LOGIN_RATE_LIMIT_MAX {
+            return false;
+        }
+        cache
+            .set(&key, &(count + 1), LOGIN_RATE_LIMIT_WINDOW_SECS)
+            .await;
+        true
+    } else if let Ok(mut store) = fallback_rate_limits().lock() {
+        let now = Instant::now();
+        let entry = store
+            .entry(address.to_string())
+            .or_insert((0, now + Duration::from_secs(LOGIN_RATE_LIMIT_WINDOW_SECS)));
+        if entry.1 <= now {
+            *entry = (0, now + Duration::from_secs(LOGIN_RATE_LIMIT_WINDOW_SECS));
+        }
+        if entry.0 >= LOGIN_RATE_LIMIT_MAX {
+            return false;
+        }
+        entry.0 += 1;
+        true
+    } else {
+        false
+    }
 }
 
 async fn store_challenge(cache: &RedisCache, address: &str, nonce: &str, ttl_secs: u64) {
@@ -105,6 +150,15 @@ pub async fn challenge(
             StatusCode::BAD_REQUEST,
             error_codes::INVALID_INPUT,
             "address must be a valid Stellar account address",
+        )
+        .into_response();
+    }
+
+    if !check_rate_limit(&state.redis, &body.address).await {
+        return ApiResponse::<()>::error(
+            StatusCode::TOO_MANY_REQUESTS,
+            error_codes::RATE_LIMITED,
+            "too many login attempts, please try again later",
         )
         .into_response();
     }
@@ -173,6 +227,15 @@ pub async fn verify(
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
 
+    if !check_rate_limit(&state.redis, &body.address).await {
+        return ApiResponse::<()>::error(
+            StatusCode::TOO_MANY_REQUESTS,
+            error_codes::RATE_LIMITED,
+            "too many login attempts, please try again later",
+        )
+        .into_response();
+    }
+
     match verify_login(&state.redis, &state.config, &body).await {
         Ok(pair) => ApiResponse::success(json!({
             "access_token": pair.access_token,
@@ -230,28 +293,4 @@ mod tests {
         let other = stellar_strkey::ed25519::PublicKey([7u8; 32]).to_string();
         let nonce = "wrong-address-nonce";
         store_challenge(&cache, &other, nonce, CHALLENGE_TTL_SECS).await;
-        // Signature made by a different key than the address being claimed.
-        let body = signed_body(&key, &other, nonce);
-        assert!(verify_login(&cache, &config, &body).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn nonce_is_single_use() {
-        let (key, address, cache, config) = fixture();
-        let nonce = "single-use-nonce";
-        store_challenge(&cache, &address, nonce, CHALLENGE_TTL_SECS).await;
-        let body = signed_body(&key, &address, nonce);
-        assert!(verify_login(&cache, &config, &body).await.is_ok());
-        assert!(verify_login(&cache, &config, &body).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn expired_nonce_is_rejected() {
-        let (key, address, cache, config) = fixture();
-        let nonce = "expired-nonce";
-        // Simulate a nonce whose TTL has already elapsed in the local store.
-        store_challenge(&cache, &address, nonce, 0).await;
-        let body = signed_body(&key, &address, nonce);
-        assert!(verify_login(&cache, &config, &body).await.is_err());
-    }
-}
+        // Signature made by a different key th

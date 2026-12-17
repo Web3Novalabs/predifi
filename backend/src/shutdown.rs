@@ -23,9 +23,9 @@
 //!    is allowed to spend draining in-flight requests before the database
 //!    pool and background workers are forcibly closed.
 //!
-//! 3. [`drain_websockets`] notifies all open WebSocket connections that the
-//!    server is shutting down, sends a close frame, and waits up to the given
-//!    deadline for each connection to finish its current message.
+//! 3. The server broadcasts the WebSocket shutdown signal at the same time as
+//!    Axum begins graceful shutdown, then [`drain_websockets`] confirms that
+//!    connections finish before the drain deadline.
 //!
 //! 4. [`drain_workers`] awaits a list of task handles with a shared deadline,
 //!    logging each that fails to finish in time.
@@ -74,6 +74,16 @@ pub fn ws_drain_timeout(configured: Option<u64>) -> Duration {
         _ => DEFAULT_WS_DRAIN_TIMEOUT_SECS,
     };
     Duration::from_secs(secs)
+}
+
+/// Wait for the process shutdown signal, then notify active WebSockets before
+/// Axum starts waiting for upgraded connections to finish.
+pub(crate) async fn signal_websockets_on_shutdown<F>(signal: F, token: WsShutdownToken)
+where
+    F: Future<Output = ()>,
+{
+    signal.await;
+    token.broadcast_shutdown();
 }
 
 // ── Signal handlers ───────────────────────────────────────────────────────────
@@ -305,11 +315,12 @@ pub async fn drain_websockets(token: &WsShutdownToken, timeout: Duration) {
 
 // ── Background worker drain ───────────────────────────────────────────────────
 
-/// Wait for a list of named background worker task handles to finish, each
-/// bounded by the same `timeout`.
+/// Wait for a list of named background worker task handles to finish within a
+/// shared `timeout` deadline.
 ///
-/// Workers that do not finish within `timeout` are aborted and a warning is
-/// logged.  Workers that complete successfully log an info message.
+/// Workers that do not finish before the shared deadline are aborted and
+/// awaited before this function returns. Workers that complete successfully
+/// log an info message.
 ///
 /// # Example
 ///
@@ -324,15 +335,11 @@ pub async fn drain_websockets(token: &WsShutdownToken, timeout: Duration) {
 /// drain_workers(workers, Duration::from_secs(30)).await;
 /// ```
 pub async fn drain_workers(workers: Vec<(&'static str, JoinHandle<()>)>, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
     for (name, handle) in workers {
-        // Captured before `handle` is moved into the timeout future below, so
-        // that the timed-out branch can still actually abort the task.
-        // Previously the handle was simply dropped on timeout, which only
-        // *detaches* a tokio task rather than aborting it — the worker would
-        // keep running in the background indefinitely after we logged that
-        // it had been aborted.
-        let abort_handle = handle.abort_handle();
-        match tokio::time::timeout(timeout, handle).await {
+        let mut handle = handle;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, &mut handle).await {
             Ok(Ok(())) => {
                 info!(worker = name, "background worker finished cleanly");
             }
@@ -353,7 +360,16 @@ pub async fn drain_workers(workers: Vec<(&'static str, JoinHandle<()>)>, timeout
                     timeout_secs = timeout.as_secs(),
                     "background worker did not finish within shutdown timeout; aborting"
                 );
-                abort_handle.abort();
+                handle.abort();
+                if let Err(join_err) = handle.await {
+                    if !join_err.is_cancelled() {
+                        error!(
+                            worker = name,
+                            error = %join_err,
+                            "background worker failed after shutdown abort"
+                        );
+                    }
+                }
             }
         }
     }
@@ -499,6 +515,25 @@ mod tests {
         assert_eq!(token.active_count(), 1, "connection remains tracked");
     }
 
+    #[tokio::test]
+    async fn shutdown_signal_notifies_websockets_before_returning() {
+        let token = WsShutdownToken::new(1);
+        let mut receiver = token.subscribe();
+        let (signal_tx, signal_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(signal_websockets_on_shutdown(
+            async move {
+                let _ = signal_rx.await;
+            },
+            token,
+        ));
+
+        assert!(receiver.try_recv().is_err());
+        signal_tx.send(()).expect("signal receiver is waiting");
+        task.await.expect("shutdown signal task should complete");
+
+        assert!(receiver.try_recv().is_ok());
+    }
+
     /// `drain_workers` completes without panic when workers finish instantly.
     #[tokio::test]
     async fn drain_workers_handles_instant_completion() {
@@ -524,6 +559,27 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(10),
             "should not have waited for the full 60 s"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_workers_uses_one_shared_deadline() {
+        let workers = (0..3)
+            .map(|_| {
+                (
+                    "slow-worker",
+                    tokio::spawn(async {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }),
+                )
+            })
+            .collect();
+
+        let start = tokio::time::Instant::now();
+        drain_workers(workers, Duration::from_millis(200)).await;
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "worker drain should use a shared deadline, not timeout per worker"
         );
     }
 }

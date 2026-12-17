@@ -314,8 +314,9 @@ pub async fn run(config: Config) {
 /// # Shutdown order
 /// 1. `signal` resolves → Axum stops accepting new connections.
 /// 2. In-flight requests drain (bounded by `config.shutdown_timeout_secs`).
-/// 3. Open WebSocket connections are sent a Close frame and given the same
-///    budget to disconnect cleanly (see [`shutdown::drain_websockets`]).
+/// 3. Open WebSocket connections receive a Close frame concurrently with the
+///    HTTP drain and are given the same budget to disconnect cleanly (see
+///    [`shutdown::drain_websockets`]).
 /// 4. Background workers (price-cache fetcher, Stellar listener,
 ///    notification sweep, pool cache warmer) are given the same budget to
 ///    finish their current unit of work before being aborted (see
@@ -451,11 +452,13 @@ where
 
     info!(address = %bind_addr, "backend server listening");
 
+    let shutdown_token = shutdown_event_bus.ws_shutdown_token();
+    let graceful_shutdown = shutdown::signal_websockets_on_shutdown(signal, shutdown_token);
     let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(signal);
+    .with_graceful_shutdown(graceful_shutdown);
 
     let drain_timeout = Duration::from_secs(config.shutdown_timeout_secs.max(1));
 
