@@ -1255,7 +1255,10 @@ impl PredifiContract {
         Self::extend_persistent(env, &idx_key);
 
         // Write the incremented counter and extend its TTL.
-        env.storage().persistent().set(&ctr_key, &(count + 1));
+        env.storage().persistent().set(
+            &ctr_key,
+            &count.checked_add(1).expect("active pool counter overflow"),
+        );
         Self::extend_persistent(env, &ctr_key);
     }
 

@@ -382,11 +382,27 @@ impl PredifiContract {
         env: &Env,
         feed_pair: Symbol,
     ) -> Result<(i128, u64, u64), PredifiError> {
-        let (price, _confidence, timestamp, expires_at): (i128, i128, u64, u64) = env
+        let (price, confidence, timestamp, expires_at): (i128, i128, u64, u64) = env
             .storage()
             .persistent()
             .get(&DataKey::PriceFeed(feed_pair))
             .ok_or(PredifiError::PriceFeedNotFound)?;
+
+        // Enforce the admin-configured confidence threshold at resolution time
+        // (#2186). Previously `min_confidence_ratio` was stored by `init_oracle`
+        // but never read, so only the hard-coded ingest cap applied.
+        let (_pyth_contract, _max_price_age, min_confidence_ratio) =
+            Self::get_oracle_config(env.clone()).ok_or(PredifiError::OracleNotInitialized)?;
+        if price <= 0 {
+            return Err(PredifiError::PriceDataInvalid);
+        }
+        let confidence_ratio_bps = confidence
+            .checked_mul(10_000)
+            .and_then(|v| v.checked_div(price))
+            .ok_or(PredifiError::PriceDataInvalid)?;
+        if confidence_ratio_bps > min_confidence_ratio as i128 {
+            return Err(PredifiError::PriceDataInvalid);
+        }
 
         Ok((price, timestamp, expires_at))
     }

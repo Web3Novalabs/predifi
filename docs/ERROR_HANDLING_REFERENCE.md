@@ -168,6 +168,33 @@ In addition to the shared enum, `predifi-contract` defines specialized domain va
 | **135** | `EmergencyCancelAlreadyApproved` | `admin` | Caller already approved this cancellation proposal. | Duplicate approval detected; await other signers. |
 | **201** | `InvalidTargetPrice` | `oracle` | `target_price` is zero or negative. | Provide strictly positive target price. |
 
+### Contract-Local Variants Not Covered Above & Code Collisions
+
+`predifi-contract` re-declares its own `#[contracterror] PredifiError` enum in
+`lib.rs` (Soroban caps a contract error enum at 32 variants). A few of its
+variants are not listed in the table above, and several **reuse a numeric code
+that means something different in the shared `PrediFiError` crate**. When
+decoding `Error(Contract, #N)` from the deployed `predifi-contract`, always use
+the contract-local meaning below; the shared crate meaning only applies to
+contracts that return `predifi_errors::PrediFiError` directly.
+
+| Code | Contract-local variant (`predifi-contract`) | Shared crate variant with same code | Cause | Suggested Resolution | Backend HTTP |
+|------|---------------------------------------------|-------------------------------------|-------|----------------------|--------------|
+| **42** | `InvalidAmount` | `InvalidPredictionAmount` | Zero/negative amount, or a payout/referral calculation failed (`calculate_claim_payout` / `calculate_referral_amount` map their error to this). | Pass a positive amount; if raised from `claim_winnings`, report it — the pool totals are inconsistent. | 400 |
+| **44** | `InsufficientBalance` | `InsufficientBalanceOrStakeLimit` | `claim_refund` found no prediction (or a zero stake) for the caller on that pool. | Check that the address actually staked on the pool. | 400 |
+| **81** | `ResolutionDelayNotMet` | `TimeConstraintError` | `resolve_pool` / price resolution called before `end_time + resolution_delay`. | Wait until `eligible_at = end_time + resolution_delay`. | 409 |
+| **84** | `TimeConstraintError` | — (shared uses 81) | Claim/resolution window not satisfied. | Check the window for the operation. | 409 |
+| **91** | `TokenNotWhitelisted` | `InvalidAddressOrToken` | `create_pool` with a token not on the betting whitelist. | Admin must whitelist the token, or use an allowed token. | 400 |
+| **94** | `InvalidAddressOrToken` | `MetadataError` | `validate_token_transfer` saw `from == to`, or an address argument was invalid. | Use distinct, valid addresses. | 400 |
+| **111** | `MaxPredictionsExceeded` | `FeeExceedsAmount` | User hit `max_predictions_per_user` for the pool. | No further predictions allowed on this pool for that user. | 409 |
+| **210** | `MinParticipantsNotMet` | — | Pool closed/resolved without the configured minimum number of participants. | Pool is expected to be canceled; users claim via `claim_refund`. | 409 |
+| **211** | `CreatorIncentiveAlreadyPaid` | — | Creator incentive for this pool was already distributed. | No action; incentive is one-time per pool. | 409 |
+
+Backend HTTP column: the backend does not proxy contract errors 1:1; when an
+indexer/API path surfaces one, it is wrapped as `AppError::InvalidInput` (400)
+for caller mistakes or `AppError::Conflict` (409) for state/timing conflicts,
+consistent with the mapping table below.
+
 ---
 
 ## Native Configuration Errors (`native_errors.rs`)

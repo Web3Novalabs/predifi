@@ -99,3 +99,48 @@ stable assets, up to 500 bps for volatile assets).
 | Sudden extreme spike | Mitigated | `MAX_PRICE_DEVIATION_MULTIPLIER = 5` in `oracle.rs` |
 | Unauthorised feed update | Mitigated | `oracle.require_auth()` + `OracleWl` whitelist |
 
+---
+
+## 8. Re-audit (issue #2186)
+
+**Live code path.** The contract entry points are in `oracle.rs`
+(`update_price_feed`, `resolve_pool_from_price`, …). `price_feed.rs` and
+`price_feed_simple.rs` define `PriceFeedAdapter` helpers that are compiled in
+but not referenced by any entry point; their `update_price_feed` does **not**
+check the oracle whitelist, so they must not be wired to a public function
+without adding `is_oracle_whitelisted`.
+
+**Verified on the live path:**
+
+- Whitelist + `require_auth` on every update; paused contract blocks updates.
+- Timestamp strictly in the past, `expires_at > timestamp`, and strictly
+  increasing per feed pair (replayed/delayed updates cannot overwrite newer data).
+- 5x deviation band against the previous price (checked arithmetic).
+- Resolution rejects `current_time > expires_at` (`PriceDataInvalid`) and
+  `current_time > timestamp + max_price_age` (`PriceStale`, saturating add).
+- Resolution waits for `end_time + resolution_delay`.
+
+**Finding P-01 (Medium) — configured confidence threshold never enforced. Fixed.**
+`init_oracle` stores `min_confidence_ratio`, but nothing read it: ingest used the
+hard-coded `MIN_CONFIDENCE_RATIO_BPS = 500`, and resolution ignored confidence
+entirely. An admin who set a tighter threshold (e.g. 100 bps) got no
+protection from it. `load_price_feed_for_resolution` now recomputes
+`confidence * 10_000 / price` (checked) and returns `PriceDataInvalid` if it
+exceeds the configured `min_confidence_ratio`.
+
+**Finding P-02 (Low) — panics in `price_feed.rs::is_price_valid`. Fixed.**
+Raw `timestamp + max_price_age` and `confidence * 10000` could panic on extreme
+values; now saturating/checked and treated as invalid.
+
+**Residual risks (accepted, documented):**
+
+- *Spot vs TWAP:* resolution uses the latest stored spot price at resolve time,
+  not a price pinned to `end_time`. A whitelisted oracle that submits a value
+  inside the 5x band and the confidence threshold just before resolution decides
+  the outcome. Mitigation is operational: few, trusted oracle keys, tight
+  `max_price_age`, and monitoring of `PriceFeedUpdatedEvent` around pool end times.
+- *5x deviation band* is wide for most assets; it stops fat-finger/garbage input,
+  not subtle manipulation.
+- *Flash loans:* not applicable — prices come from whitelisted off-chain
+  publishers, never from on-chain AMM reserves.
+
