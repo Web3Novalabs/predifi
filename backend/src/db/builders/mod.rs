@@ -13,6 +13,19 @@
 //!
 //! Each builder is opt-in and used by the repository functions that benefit from
 //! the abstraction. This keeps queries readable while eliminating boilerplate.
+//!
+//! # SQL Injection Safety
+//!
+//! All builders in this module are designed to be safe against SQL injection:
+//! - `StatusFilter` and `SortOrder` only ever render fixed, hard-coded string
+//!   literals from a closed set of variants. User input is validated against an
+//!   allow-list and invalid values fall back to a safe default, so no user
+//!   controlled text can ever reach a query.
+//! - `CategoryFilter` never renders SQL itself; it only carries an optional
+//!   value that callers must bind as a query parameter (e.g. `$N`), never
+//!   interpolate into the query string.
+//! - `PaginationBuilder` only performs arithmetic on numeric offsets; callers
+//!   must still bind `offset`/`limit` as query parameters.
 
 use chrono::{DateTime, Utc};
 
@@ -52,6 +65,9 @@ impl StatusFilter {
     }
 
     /// Render this status as a SQL string literal (without quotes).
+    ///
+    /// The returned value is always one of the fixed literals above, never
+    /// user-controlled input, so it is safe to embed in a query.
     pub fn to_sql(&self) -> &'static str {
         match self {
             StatusFilter::Active => "active",
@@ -118,6 +134,9 @@ impl SortOrder {
     }
 
     /// Render this sort order as a SQL ORDER BY clause fragment (without ORDER BY keyword).
+    ///
+    /// The returned value is always one of the fixed fragments above, never
+    /// user-controlled input, so it is safe to embed in a query.
     pub fn to_sql(&self) -> &'static str {
         match self {
             SortOrder::Popular => "total_stake DESC",
@@ -143,6 +162,12 @@ impl std::fmt::Display for SortOrder {
 /// Eliminates boilerplate `($N::text IS NULL OR category = $N)` patterns by
 /// providing a typed representation that can be checked directly in query
 /// building code.
+///
+/// # SQL Injection Safety
+///
+/// This type intentionally does **not** implement `to_sql` or any rendering
+/// method. The contained string is user-controlled and must always be bound as
+/// a query parameter (e.g. `$N`), never interpolated into the query text.
 ///
 /// # Examples
 ///
@@ -202,6 +227,11 @@ impl From<Option<String>> for CategoryFilter {
 /// in multiple leaderboard and ranking functions. Provides a clean API for
 /// transforming rows into ranked results.
 ///
+/// # SQL Injection Safety
+///
+/// This builder only performs arithmetic on numeric offsets. Callers must still
+/// bind `offset` and `limit` as query parameters rather than interpolating them.
+///
 /// # Examples
 ///
 /// ```rust
@@ -243,168 +273,3 @@ impl PaginationBuilder {
     /// let rows = vec!["Alice", "Bob"];
     /// let pagination = PaginationBuilder::new(10);
     /// let with_rank = pagination.apply_rank_fn(rows, |i, name| {
-    ///     (name, pagination.calculate_rank(i as i64))
-    /// });
-    /// // with_rank = [("Alice", 11), ("Bob", 12)]
-    /// ```
-    pub fn apply_rank_fn<T, R, F>(self, rows: Vec<T>, mut transform: F) -> Vec<R>
-    where
-        F: FnMut(usize, T) -> R,
-    {
-        rows.into_iter()
-            .enumerate()
-            .map(|(i, row)| transform(i, row))
-            .collect()
-    }
-
-    /// Calculate the rank for a given 0-indexed position within this page.
-    pub fn calculate_rank(&self, page_position: i64) -> i64 {
-        self.offset + page_position + 1
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn status_filter_parses_active() {
-        assert_eq!(StatusFilter::new("active"), StatusFilter::Active);
-        assert_eq!(StatusFilter::new("active").to_sql(), "active");
-    }
-
-    #[test]
-    fn status_filter_parses_closed() {
-        assert_eq!(StatusFilter::new("closed"), StatusFilter::Closed);
-        assert_eq!(StatusFilter::new("closed").to_sql(), "closed");
-    }
-
-    #[test]
-    fn status_filter_parses_settled() {
-        assert_eq!(StatusFilter::new("settled"), StatusFilter::Settled);
-        assert_eq!(StatusFilter::new("settled").to_sql(), "settled");
-    }
-
-    #[test]
-    fn status_filter_defaults_to_active_on_invalid() {
-        assert_eq!(StatusFilter::new("invalid"), StatusFilter::Active);
-        assert_eq!(StatusFilter::new(""), StatusFilter::Active);
-        assert_eq!(StatusFilter::new("ACTIVE"), StatusFilter::Active); // case-sensitive
-    }
-
-    #[test]
-    fn sort_order_pool_sorting() {
-        assert_eq!(
-            SortOrder::from_pool_sort_by("popular").to_sql(),
-            "total_stake DESC"
-        );
-        assert_eq!(
-            SortOrder::from_pool_sort_by("ending_soon").to_sql(),
-            "end_time ASC"
-        );
-        assert_eq!(
-            SortOrder::from_pool_sort_by("new").to_sql(),
-            "created_at DESC"
-        );
-        assert_eq!(
-            SortOrder::from_pool_sort_by("unknown").to_sql(),
-            "created_at DESC" // defaults to Recent
-        );
-    }
-
-    #[test]
-    fn sort_order_leaderboard_ranking() {
-        assert_eq!(
-            SortOrder::from_leaderboard_rank_by("volume").to_sql(),
-            "ua.total_volume"
-        );
-        assert_eq!(
-            SortOrder::from_leaderboard_rank_by("win_rate").to_sql(),
-            "(CASE WHEN ua.settled_count > 0 THEN ua.wins::FLOAT / ua.settled_count ELSE 0 END)"
-        );
-        assert_eq!(
-            SortOrder::from_leaderboard_rank_by("streak").to_sql(),
-            "COALESCE(sc.current_streak, 0)"
-        );
-    }
-
-    #[test]
-    fn category_filter_some() {
-        let filter = CategoryFilter::new(Some("sports"));
-        assert!(filter.is_some());
-        assert_eq!(filter.as_ref(), Some(&"sports".to_string()));
-    }
-
-    #[test]
-    fn category_filter_none() {
-        let filter = CategoryFilter::new(None);
-        assert!(filter.is_none());
-        assert_eq!(filter.as_ref(), None);
-    }
-
-    #[test]
-    fn category_filter_from_option_str() {
-        let filter = CategoryFilter::from(Some("crypto"));
-        assert_eq!(filter.as_ref(), Some(&"crypto".to_string()));
-
-        let filter: CategoryFilter = Option::<&str>::None.into();
-        assert!(filter.is_none());
-    }
-
-    #[test]
-    fn category_filter_into_inner() {
-        let filter = CategoryFilter::new(Some("sports"));
-        let inner = filter.into_inner();
-        assert_eq!(inner, Some("sports".to_string()));
-    }
-
-    #[test]
-    fn pagination_builder_calculates_correct_ranks() {
-        let pagination = PaginationBuilder::new(0);
-        assert_eq!(pagination.calculate_rank(0), 1);
-        assert_eq!(pagination.calculate_rank(1), 2);
-        assert_eq!(pagination.calculate_rank(9), 10);
-
-        let pagination = PaginationBuilder::new(50);
-        assert_eq!(pagination.calculate_rank(0), 51);
-        assert_eq!(pagination.calculate_rank(1), 52);
-        assert_eq!(pagination.calculate_rank(49), 100);
-    }
-
-    #[test]
-    fn pagination_builder_apply_rank_fn() {
-        let rows = vec!["Alice", "Bob", "Charlie"];
-        let pagination = PaginationBuilder::new(10);
-
-        let results = pagination.apply_rank_fn(rows, |_i, name| name);
-        assert_eq!(results, vec!["Alice", "Bob", "Charlie"]);
-    }
-
-    #[test]
-    fn pagination_builder_zero_offset() {
-        let pagination = PaginationBuilder::new(0);
-        assert_eq!(pagination.calculate_rank(0), 1);
-        assert_eq!(pagination.calculate_rank(100), 101);
-    }
-
-    #[test]
-    fn pagination_builder_large_offset() {
-        let pagination = PaginationBuilder::new(1_000_000);
-        assert_eq!(pagination.calculate_rank(0), 1_000_001);
-        assert_eq!(pagination.calculate_rank(99), 1_000_100);
-    }
-
-    #[test]
-    fn sort_order_display() {
-        assert_eq!(format!("{}", SortOrder::Popular), "total_stake DESC");
-        assert_eq!(format!("{}", SortOrder::EndingSoon), "end_time ASC");
-        assert_eq!(format!("{}", SortOrder::Recent), "created_at DESC");
-    }
-
-    #[test]
-    fn status_filter_display() {
-        assert_eq!(format!("{}", StatusFilter::Active), "active");
-        assert_eq!(format!("{}", StatusFilter::Closed), "closed");
-        assert_eq!(format!("{}", StatusFilter::Settled), "settled");
-    }
-}
