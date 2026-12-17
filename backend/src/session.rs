@@ -1,11 +1,4 @@
-//! Hardened session management for authenticated users.
-//!
-//! Features:
-//! - Session fixation prevention (rotate session id on authenticate)
-//! - Idle timeout enforcement
-//! - Concurrent session limits per user
-//! - Session invalidation on password/key changes
-//! - Session activity logging for audit trails
+
 
 use std::collections::{hash_map::DefaultHasher, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
