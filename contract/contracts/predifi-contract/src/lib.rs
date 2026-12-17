@@ -6,8 +6,8 @@
 extern crate std;
 
 mod admin;
-// #[cfg(test)]
-// mod benchmark_test;
+#[cfg(test)]
+mod benchmark_test;
 #[cfg(test)]
 mod boundary_edge_case_tests;
 #[cfg(test)]
