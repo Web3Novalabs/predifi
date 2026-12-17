@@ -463,14 +463,32 @@ sequenceDiagram
     participant Contract as PrediFi Contract
     participant Resolver as Any Caller / Operator
 
-    Feeder->>Contract: update_price_feed(feed_pair, price, conf, timestamp)
-    Contract->>Contract: Store fresh price in Persistent Storage
+    Feeder->>Contract: update_price_feed(feed_pair, price, conf, timestamp, expires_at)
+    alt oracle not whitelisted
+        Contract-->>Feeder: Unauthorized
+    else timestamp not in the past / not newer than stored / conf > 5% / price outside 1/5x..5x of previous
+        Contract-->>Feeder: InvalidData (stored price unchanged)
+    else valid
+        Contract->>Contract: Store (price, conf, timestamp, expires_at) in Persistent Storage
+        Contract->>Contract: Emit PriceFeedUpdatedEvent
+    end
     Note over Contract: Pool end_time + resolution_delay elapses
     Resolver->>Contract: resolve_pool_from_price(pool_id)
-    Contract->>Contract: Evaluate price condition against cached feed
-    Contract->>Contract: Set pool state to Resolved (winning outcome selected)
-    Contract->>Contract: Emit PoolResolvedEvent
+    Contract->>Contract: Load PriceCondition(pool_id) and PriceFeed(feed_pair)
+    alt now > expires_at
+        Contract-->>Resolver: PriceDataInvalid
+    else now > timestamp + max_price_age
+        Contract-->>Resolver: PriceStale
+    else fresh
+        Contract->>Contract: Compare price to target ± tolerance_bps (eq / gt / lt)
+        Contract->>Contract: Lock fee_bps from fee tiers, set state Resolved
+        Contract->>Contract: Emit PoolResolvedEvent
+    end
 ```
+
+Multiple whitelisted oracles may publish the same feed pair; the contract keeps
+only the newest observation per pair, so resolution always uses the latest
+accepted price. See `price_feed_integration_tests.rs` for the covered scenarios.
 
 ### 4. Payout Settlement & Fee Routing Flow
 
@@ -494,6 +512,11 @@ sequenceDiagram
     Contract->>Treasury: Accrue Protocol Fee
     Contract->>Contract: Emit WinningsClaimedEvent & ReferralPaidEvent
 ```
+
+`fee_bps` is locked in when the pool resolves: the highest fee tier whose
+`stake_threshold` is <= the pool's final `total_stake` applies, otherwise the
+global base fee. Tier or base-fee changes after resolution do not affect
+payouts (see `fee_tier_integration_tests.rs`).
 
 ---
 

@@ -2,6 +2,23 @@
 //!
 //! This module contains all constant values used throughout the PrediFi contract,
 //! including storage parameters, pool limits, and default values.
+//!
+//! Every constant documents its **units**, the **rationale** for its value and
+//! the **impact of changing it**. Units used throughout:
+//!
+//! | Unit              | Meaning                                                        |
+//! |-------------------|----------------------------------------------------------------|
+//! | ledgers           | Stellar ledger count (~5 s each, 17,280 per day)               |
+//! | seconds           | Unix seconds, compared against `env.ledger().timestamp()`      |
+//! | bps               | Basis points: 1 bps = 0.01%, 10,000 bps = 100%                 |
+//! | token base units  | Smallest unit of the pool token (stroops for XLM: 1 XLM = 10^7)|
+//! | count             | Dimensionless number of items                                  |
+//!
+//! Several values are only *defaults*: once an admin stores an override in
+//! `Config` (or a dedicated storage key) the stored value wins, so changing a
+//! default here only affects fresh deployments or unset keys. Values that act
+//! as sentinels or mathematical definitions (`UNRESOLVED_OUTCOME`,
+//! `MAX_TOLERANCE`) must never change without a storage migration.
 
 // ═══════════════════════════════════════════════════════════════════════════
 // STORAGE & LEDGER CONSTANTS
@@ -449,8 +466,28 @@ pub const FEE_CHANGE_TIMELOCK_SECONDS: u64 = 86_400;
 /// Default minimum number of unique participants a pool must reach before its
 /// creator is eligible for the creator-incentive payout (issue #1933).
 ///
-/// Admins can override this via `set_creator_min_participants`. This default
-/// only applies when no override has been stored yet.
+/// **Units:** Count of distinct participant addresses (dimensionless)
+/// **Value:** 5 participants
+///
+/// **Rationale:** The creator incentive rewards pools that attract genuine
+/// engagement. Without a participation floor a creator could open a pool,
+/// stake from one or two of their own addresses and collect the incentive on
+/// a market nobody else used. Five unique participants is a low bar for a real
+/// market while making self-dealing require several funded addresses.
+///
+/// **Impact of changes:**
+/// - Increasing this value (e.g., to 20) makes sybil farming of the incentive
+///   more expensive, but small or niche markets would rarely qualify, reducing
+///   the incentive for creators to open them.
+/// - Decreasing this value (e.g., to 1 or 2) lets almost every pool qualify,
+///   making the incentive trivially farmable by a creator betting from their
+///   own addresses.
+/// - Admins can override this via `set_creator_min_participants`; this default
+///   only applies when no override has been stored yet, so changing it does not
+///   affect deployments that already set a value.
+///
+/// **Used for:** `participants_count >= get_creator_min_participants()` eligibility
+/// check in `claim_creator_incentive`.
 pub const DEFAULT_CREATOR_MIN_PARTICIPANTS: u32 = 5;
 
 #[cfg(test)]
