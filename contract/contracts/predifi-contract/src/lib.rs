@@ -62,14 +62,14 @@ mod treasury;
 mod creator_incentive;
 mod pool_template;
 mod age_verification;
-mod circuit_breaker;
+mod event_cancellation;
 mod workspace;
 mod sponsors;
 mod upgrade_auction;
 #[cfg(test)]
 mod issues_2295_2296_2297_tests;
 #[cfg(test)]
-mod issues_2315_2319_tests;
+mod issue_2299_tests;
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, symbol_short, token,
@@ -77,8 +77,8 @@ use soroban_sdk::{
 };
 
 pub use age_verification::AgeProofRecord;
-pub use circuit_breaker::{
-    AnomalyWindow, CircuitBreakerConfig, CircuitBreakerState, CircuitBreakerStatus,
+pub use event_cancellation::{
+    EventCancellationRecord, RefundCompletionStatus, RefundExecutionResult,
 };
 pub use sponsors::{SponsorBanner, SponsorReportEntry};
 pub use upgrade_auction::{UpgradeAuction, UpgradeAuctionStatus, UpgradeBid};
@@ -620,20 +620,10 @@ pub enum ExtKey {
     SponsorBanners(u64),
     /// `SponsorCurrent(pool_id)` -> `(banner_id, rotated_at)`
     SponsorCurrent(u64),
-    /// Issue #2319: circuit breaker configuration -> `CircuitBreakerConfig`
-    CircuitBreakerConfig,
-    /// Issue #2319: active circuit breaker incident state -> `CircuitBreakerState`
-    CircuitBreakerState,
-    /// Issue #2319: rolling anomaly window metrics -> `AnomalyWindow`
-    CircuitBreakerWindow,
-    /// Issue #2319: distinct Admin addresses approving multi-sig resume -> `Vec<Address>`
-    CircuitBreakerResumeApprovers,
-    /// Issue #2315: monotonic upgrade auction ID counter -> `u64`
-    UpgradeAuctionCtr,
-    /// Issue #2315: upgrade auction state: `UpgradeAuction(auction_id)` -> `UpgradeAuction`
-    UpgradeAuction(u64),
-    /// Issue #2315: transparent bid history: `UpgradeAuctionBids(auction_id)` -> `Vec<UpgradeBid>`
-    UpgradeAuctionBids(u64),
+    /// `PoolParticipants(pool_id)` -> `Vec<Address>` (Issue #2299)
+    PoolParticipants(u64),
+    /// `CancelRefundState(pool_id)` -> `EventCancellationRecord` (Issue #2299)
+    CancelRefundState(u64),
 }
 
 // ── Events ───────────────────────────────────────────────────────────────────

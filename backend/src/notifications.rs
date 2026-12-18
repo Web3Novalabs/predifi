@@ -15,6 +15,13 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 use tracing::{info, instrument, warn};
 
+pub use crate::notification_preferences::{
+    enforce_quiet_hours, load_notification_preferences, route_notification,
+    save_notification_preferences, ChannelPreferences, NotificationChannel, NotificationPayload,
+    NotificationPreferences, NotificationPreferencesError, QuietHours, QuietHoursDecision,
+    RoutingDecision, SaveNotificationPreferencesRequest,
+};
+
 /// How far ahead of `end_time` a pool counts as "ending soon".
 const POOL_ENDING_SOON_WINDOW: &str = "1 hour";
 /// How far ahead of claim-window expiry a user is warned.

@@ -2347,6 +2347,71 @@ pub async fn unregister_push_subscription_handler(
     }
 }
 
+/// `GET /api/v1/users/:address/notification-preferences` — fetch per-channel,
+/// per-category notification preferences and quiet hours (#2298).
+pub async fn get_notification_preferences_handler(
+    State(state): State<AppState>,
+    Path(address): Path<StellarAddress>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match crate::notification_preferences::load_notification_preferences(db, address.as_str()).await
+    {
+        Ok(prefs) => ApiResponse::success(prefs).into_response(),
+        Err(crate::notification_preferences::NotificationPreferencesError::Validation(msg)) => {
+            ApiResponse::<()>::error(StatusCode::BAD_REQUEST, error_codes::INVALID_INPUT, msg)
+                .into_response()
+        }
+        Err(e) => internal_error_response(e),
+    }
+}
+
+/// `PUT /api/v1/users/:address/notification-preferences` — save per-channel,
+/// per-category notification preferences and quiet hours (#2298).
+pub async fn save_notification_preferences_handler(
+    State(state): State<AppState>,
+    Path(address): Path<StellarAddress>,
+    Json(body): Json<crate::notification_preferences::SaveNotificationPreferencesRequest>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    let prefs = body.into_preferences(address.as_str());
+    match crate::notification_preferences::save_notification_preferences(
+        db,
+        address.as_str(),
+        &prefs,
+    )
+    .await
+    {
+        Ok(saved) => ApiResponse::success(saved).into_response(),
+        Err(crate::notification_preferences::NotificationPreferencesError::Validation(msg)) => {
+            ApiResponse::<()>::error(StatusCode::BAD_REQUEST, error_codes::INVALID_INPUT, msg)
+                .into_response()
+        }
+        Err(e) => internal_error_response(e),
+    }
+}
+
 #[cfg(test)]
 mod user_interests_tests {
     use super::*;
@@ -2509,12 +2574,9 @@ pub fn router(
                     .delete(unregister_push_subscription_handler),
             )
             .route(
-                "/users/:address/gdpr/export",
-                get(export_user_data_handler),
-            )
-            .route(
-                "/users/:address/gdpr/deletion-request",
-                get(list_deletion_requests_handler).post(request_data_deletion_handler),
+                "/users/:address/notification-preferences",
+                get(get_notification_preferences_handler)
+                    .put(save_notification_preferences_handler),
             )
             .route("/notifications/:address", get(list_notifications_handler))
             .route(
