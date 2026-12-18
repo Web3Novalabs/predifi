@@ -51,6 +51,10 @@ mod withdraw_treasury_boundary_tests;
 #[cfg(test)]
 mod fee_tiers_test;
 #[cfg(test)]
+mod fee_tier_integration_tests;
+#[cfg(test)]
+mod price_feed_integration_tests;
+#[cfg(test)]
 mod edge_case_tests;
 #[cfg(test)]
 mod batch_claim_winnings_boundary_tests;
