@@ -199,6 +199,14 @@ impl RedisCache {
         self.manager.is_some() || self.simulate_available
     }
 
+    /// Return a cloned [`ConnectionManager`] when Redis is connected.
+    ///
+    /// Used by Redis-backed subsystems such as sliding-window rate limiting
+    /// (#2301) that need sorted-set and atomic pipeline primitives.
+    pub(crate) fn connection_manager(&self) -> Option<ConnectionManager> {
+        self.manager.clone()
+    }
+
     /// Get a value from cache
     ///
     /// Returns None if:

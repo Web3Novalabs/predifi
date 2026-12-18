@@ -10,6 +10,7 @@ pub mod cache_warmer;
 pub mod config;
 pub mod constants;
 pub mod db;
+pub mod ddos_protection;
 pub mod email;
 pub mod errors;
 pub mod health;
