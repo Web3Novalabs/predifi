@@ -1,0 +1,21 @@
+# Example values for the root PrediFi Terraform module.
+# Prefer environment wrappers in environments/staging or environments/production.
+
+project     = "predifi"
+environment = "production"
+aws_region  = "us-east-1"
+
+vpc_id             = "vpc-xxxxxxxx"
+public_subnet_ids  = ["subnet-public-a", "subnet-public-b"]
+private_subnet_ids = ["subnet-private-a", "subnet-private-b"]
+
+ami_id     = "ami-xxxxxxxxxxxxxxxxx"
+key_name   = null
+domain_name     = "api.predifi.example"
+route53_zone_id = "ZXXXXXXXXXXXXX"
+ssl_sans        = []
+create_www_record = false
+
+# Monitoring/alerting
+monitoring_allowed_cidrs     = ["10.0.0.0/8"]
+monitoring_alert_webhook_url = "https://hooks.example.com/predifi-alerts"
