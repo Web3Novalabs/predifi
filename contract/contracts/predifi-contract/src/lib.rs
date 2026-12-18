@@ -62,10 +62,13 @@ mod treasury;
 mod creator_incentive;
 mod pool_template;
 mod age_verification;
+mod event_cancellation;
 mod workspace;
 mod sponsors;
 #[cfg(test)]
 mod issues_2295_2296_2297_tests;
+#[cfg(test)]
+mod issue_2299_tests;
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, symbol_short, token,
@@ -73,6 +76,9 @@ use soroban_sdk::{
 };
 
 pub use age_verification::AgeProofRecord;
+pub use event_cancellation::{
+    EventCancellationRecord, RefundCompletionStatus, RefundExecutionResult,
+};
 pub use sponsors::{SponsorBanner, SponsorReportEntry};
 pub use workspace::{
     EditConflict, SyncOutcome, Workspace, WorkspaceChange, WorkspaceComment, WorkspaceTask,
@@ -612,6 +618,10 @@ pub enum ExtKey {
     SponsorBanners(u64),
     /// `SponsorCurrent(pool_id)` -> `(banner_id, rotated_at)`
     SponsorCurrent(u64),
+    /// `PoolParticipants(pool_id)` -> `Vec<Address>` (Issue #2299)
+    PoolParticipants(u64),
+    /// `CancelRefundState(pool_id)` -> `EventCancellationRecord` (Issue #2299)
+    CancelRefundState(u64),
 }
 
 // ── Events ───────────────────────────────────────────────────────────────────
