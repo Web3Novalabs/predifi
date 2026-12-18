@@ -42,6 +42,12 @@ variable "prometheus_scrape_targets" {
   default     = []
 }
 
+variable "alert_webhook_url" {
+  type        = string
+  description = "Webhook endpoint Alertmanager posts notifications to (Slack/PagerDuty/etc.)."
+  default     = "http://127.0.0.1:9000/alerts"
+}
+
 resource "random_password" "grafana_admin" {
   length  = 24
   special = false
@@ -58,6 +64,7 @@ locals {
     fi
 
     mkdir -p /opt/predifi-monitoring/prometheus/alerts
+    mkdir -p /opt/predifi-monitoring/alertmanager
     cat >/opt/predifi-monitoring/prometheus/alerts/predifi_alerts.yml <<EOF
 groups:
   - name: predifi_production_alerts
@@ -111,6 +118,13 @@ groups:
           severity: critical
         annotations:
           summary: "Database query error spike detected"
+      - alert: DatabaseConnectionPoolExhausted
+        expr: db_pool_available_connections <= 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Database connection pool exhausted (no available connections)"
       - alert: HighRedisErrors
         expr: sum(rate(app_redis_operations_total{result="error"}[5m])) > 10
         for: 2m
@@ -118,8 +132,15 @@ groups:
           severity: warning
         annotations:
           summary: "High Redis operation error rate"
+      - alert: RedisMemoryUsageHigh
+        expr: (redis_memory_used_bytes / redis_memory_max_bytes) * 100 > 80
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis memory usage exceeded 80%"
       - alert: ContractInteractionFailures
-        expr: sum(rate(app_db_queries_total{query_type=~".*contract.*",result="error"}[5m])) > 0
+        expr: sum(rate(app_contract_interactions_total{result="error"}[5m])) > 0
         for: 1m
         labels:
           severity: critical
@@ -132,13 +153,25 @@ groups:
           severity: critical
         annotations:
           summary: "Backend memory usage exceeded 90% threshold"
+      - alert: BackendOutOfMemoryEvents
+        expr: increase(app_oom_events_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Backend out-of-memory event detected"
 EOF
 
     cat >/opt/predifi-monitoring/prometheus/prometheus.yml <<EOF
 global:
   scrape_interval: 15s
+  evaluation_interval: 15s
 rule_files:
   - /etc/prometheus/alerts/*.yml
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
 scrape_configs:
   - job_name: predifi
     metrics_path: /metrics
@@ -146,15 +179,40 @@ scrape_configs:
       - targets: [${local.scrape_list}]
 EOF
 
-    docker rm -f prometheus grafana 2>/dev/null || true
+    cat >/opt/predifi-monitoring/alertmanager/alertmanager.yml <<EOF
+global:
+  resolve_timeout: 5m
+route:
+  receiver: default
+  group_by: ["alertname", "severity"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 3h
+receivers:
+  - name: default
+    webhook_configs:
+      - url: "${var.alert_webhook_url}"
+        send_resolved: true
+EOF
+
+    docker rm -f prometheus grafana alertmanager 2>/dev/null || true
+    docker network create predifi-monitoring >/dev/null 2>&1 || true
+
+    docker run -d --name alertmanager --restart=always \
+      --network predifi-monitoring \
+      -p 9093:9093 \
+      -v /opt/predifi-monitoring/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml \
+      prom/alertmanager:v0.27.0
 
     docker run -d --name prometheus --restart=always \
+      --network predifi-monitoring \
       -p 9090:9090 \
       -v /opt/predifi-monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml \
       -v /opt/predifi-monitoring/prometheus/alerts:/etc/prometheus/alerts \
       prom/prometheus:v2.54.1
 
     docker run -d --name grafana --restart=always \
+      --network predifi-monitoring \
       -p 3000:3000 \
       -e GF_SECURITY_ADMIN_USER=${var.grafana_admin_user} \
       -e GF_SECURITY_ADMIN_PASSWORD=${random_password.grafana_admin.result} \
