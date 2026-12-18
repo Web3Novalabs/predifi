@@ -109,6 +109,7 @@ module "monitoring" {
   key_name            = var.key_name
   grafana_admin_user  = var.grafana_admin_user
   allowed_cidr_blocks = var.monitoring_allowed_cidrs
+  alert_webhook_url   = var.monitoring_alert_webhook_url
   prometheus_scrape_targets = [
     module.loadbalancer.alb_dns_name,
   ]

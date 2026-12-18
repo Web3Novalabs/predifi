@@ -66,10 +66,12 @@ terraform apply
 | loadbalancer | ALB, HTTPS/HTTP listeners, API target group |
 | ssl | ACM cert + DNS validation records |
 | dns | Route53 A/alias records |
-| monitoring | EC2 with Dockerized Prometheus v2.54 + Grafana 11 |
+| monitoring | EC2 with Dockerized Prometheus v2.54, Alertmanager v0.27, + Grafana 11 |
 
 ## Notes
 
 - App instances listen on `:8080` and are only reachable from the VPC / ALB path.
 - Grafana admin password is generated and exposed as a sensitive output.
+- Prometheus evaluates alert rules for API errors, p99 latency, DB pool exhaustion, Redis memory, contract interaction failures, and backend OOM events; Alertmanager routes notifications to `monitoring_alert_webhook_url`.
 - Configure an S3 backend in `environments/staging/main.tf` or `environments/production/main.tf` before team use.
+- CI validates formatting and `terraform validate` for the root and environment wrappers (`.github/workflows/terraform.yml`).
