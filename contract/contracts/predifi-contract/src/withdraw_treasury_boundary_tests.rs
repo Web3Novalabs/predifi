@@ -496,3 +496,211 @@ fn test_1523_withdraw_i128_max_against_small_balance_fails() {
     assert_eq!(ctx.contract_balance(), 100);
     assert_eq!(ctx.treasury_balance(), 0);
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// #2157 — Additional Boundary & Edge Case Tests for `withdraw_treasury`
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// #2157 (a): Withdrawing one unit more than the contract balance fails with
+/// `InsufficientBalance` and leaves both contract and treasury balances intact.
+#[test]
+fn test_2157_withdraw_more_than_balance_leaves_balances_unchanged() {
+    let env = Env::default();
+    let ctx = TreasuryTestEnv::new(&env);
+
+    let initial = 2_500i128;
+    ctx.fund_contract(initial);
+
+    let result = ctx.client.try_withdraw_treasury(
+        &ctx.admin,
+        &ctx.token_address,
+        &(initial + 1),
+        &ctx.treasury,
+    );
+
+    assert_eq!(
+        result,
+        Err(Ok(PredifiError::InsufficientBalance)),
+        "over-withdrawal must return InsufficientBalance"
+    );
+    assert_eq!(ctx.contract_balance(), initial);
+    assert_eq!(ctx.treasury_balance(), 0);
+}
+
+/// #2157 (b): Withdrawing exactly zero fails with `InvalidAmount` and does not
+/// mutate balances.
+#[test]
+fn test_2157_withdraw_zero_fails_with_invalid_amount() {
+    let env = Env::default();
+    let ctx = TreasuryTestEnv::new(&env);
+
+    ctx.fund_contract(1_000);
+
+    let result = ctx.client.try_withdraw_treasury(
+        &ctx.admin,
+        &ctx.token_address,
+        &0i128,
+        &ctx.treasury,
+    );
+
+    assert_eq!(
+        result,
+        Err(Ok(PredifiError::InvalidAmount)),
+        "zero withdrawal must return InvalidAmount"
+    );
+    assert_eq!(ctx.contract_balance(), 1_000);
+    assert_eq!(ctx.treasury_balance(), 0);
+}
+
+/// #2157 (b): Withdrawing a negative amount fails with `InvalidAmount`.
+#[test]
+fn test_2157_withdraw_negative_fails_with_invalid_amount() {
+    let env = Env::default();
+    let ctx = TreasuryTestEnv::new(&env);
+
+    ctx.fund_contract(1_000);
+
+    let result = ctx.client.try_withdraw_treasury(
+        &ctx.admin,
+        &ctx.token_address,
+        &-1i128,
+        &ctx.treasury,
+    );
+
+    assert_eq!(
+        result,
+        Err(Ok(PredifiError::InvalidAmount)),
+        "negative withdrawal must return InvalidAmount"
+    );
+    assert_eq!(ctx.contract_balance(), 1_000);
+    assert_eq!(ctx.treasury_balance(), 0);
+}
+
+/// #2157 (c): A stranger (no role) cannot withdraw treasury funds.
+#[test]
+fn test_2157_stranger_cannot_withdraw_treasury() {
+    let env = Env::default();
+    let ctx = TreasuryTestEnv::new(&env);
+
+    ctx.fund_contract(1_000);
+
+    let stranger = Address::generate(&env);
+    let result = ctx.client.try_withdraw_treasury(
+        &stranger,
+        &ctx.token_address,
+        &250i128,
+        &ctx.treasury,
+    );
+
+    assert_eq!(
+        result,
+        Err(Ok(PredifiError::Unauthorized)),
+        "stranger must be rejected with Unauthorized"
+    );
+    assert_eq!(ctx.contract_balance(), 1_000);
+    assert_eq!(ctx.treasury_balance(), 0);
+}
+
+/// #2157 (c): The operator role (role 1) is not the admin role (role 0) and
+/// must be rejected with `Unauthorized`.
+#[test]
+fn test_2157_operator_cannot_withdraw_treasury() {
+    let env = Env::default();
+    let ctx = TreasuryTestEnv::new(&env);
+
+    ctx.fund_contract(1_000);
+
+    let result = ctx.client.try_withdraw_treasury(
+        &ctx.operator,
+        &ctx.token_address,
+        &250i128,
+        &ctx.treasury,
+    );
+
+    assert_eq!(
+        result,
+        Err(Ok(PredifiError::Unauthorized)),
+        "operator must be rejected with Unauthorized"
+    );
+    assert_eq!(ctx.contract_balance(), 1_000);
+    assert_eq!(ctx.treasury_balance(), 0);
+}
+
+/// #2157 (d): Admin can withdraw a non-whitelisted token; recipient receives
+/// the full amount and the contract balance is reduced accordingly.
+#[test]
+fn test_2157_non_whitelisted_token_withdrawal_balances() {
+    let env = Env::default();
+    let ctx = TreasuryTestEnv::new(&env);
+
+    let non_wl_admin = Address::generate(&env);
+    let non_wl_contract = env.register_stellar_asset_contract_v2(non_wl_admin);
+    let non_wl_address = non_wl_contract.address();
+    let non_wl_token = token::Client::new(&env, &non_wl_address);
+    let non_wl_token_admin = token::StellarAssetClient::new(&env, &non_wl_address);
+
+    let contract_id = ctx.client.address.clone();
+    non_wl_token_admin.mint(&contract_id, &1_500i128);
+    assert!(!ctx.client.is_token_allowed(&non_wl_address));
+
+    let recipient = Address::generate(&env);
+    ctx.client.withdraw_treasury(
+        &ctx.admin,
+        &non_wl_address,
+        &1_000i128,
+        &recipient,
+    );
+
+    assert_eq!(non_wl_token.balance(&recipient), 1_000);
+    assert_eq!(non_wl_token.balance(&contract_id), 500);
+}
+
+/// #2157 (e): Treasury balance consistency across multiple sequential
+/// withdrawals, with a final over-withdrawal attempt that must fail without
+/// altering balances.
+#[test]
+fn test_2157_multiple_withdrawals_consistency_and_final_over_withdrawal() {
+    let env = Env::default();
+    let ctx = TreasuryTestEnv::new(&env);
+
+    let initial = 4_000i128;
+    ctx.fund_contract(initial);
+
+    let recipient = Address::generate(&env);
+    let withdrawals: &[i128] = &[250, 750, 1_000, 1_500];
+    let mut total: i128 = 0;
+
+    for &amount in withdrawals {
+        ctx.client
+            .withdraw_treasury(&ctx.admin, &ctx.token_address, &amount, &recipient);
+        total += amount;
+        assert_eq!(
+            ctx.contract_balance(),
+            initial - total,
+            "contract balance must equal initial minus cumulative withdrawals"
+        );
+        assert_eq!(
+            ctx.token.balance(&recipient),
+            total,
+            "recipient balance must equal cumulative withdrawals"
+        );
+    }
+
+    assert_eq!(ctx.contract_balance(), 500);
+    assert_eq!(ctx.token.balance(&recipient), 3_500);
+
+    // Final over-withdrawal attempt must fail and leave balances untouched.
+    let result = ctx.client.try_withdraw_treasury(
+        &ctx.admin,
+        &ctx.token_address,
+        &501i128,
+        &recipient,
+    );
+    assert_eq!(
+        result,
+        Err(Ok(PredifiError::InsufficientBalance)),
+        "over-withdrawal after multiple withdrawals must return InsufficientBalance"
+    );
+    assert_eq!(ctx.contract_balance(), 500);
+    assert_eq!(ctx.token.balance(&recipient), 3_500);
+}

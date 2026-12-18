@@ -442,3 +442,115 @@ fn test_batch_claim_blocked_when_contract_paused() {
     let res = ctx.client.try_batch_claim_winnings(&user, &vec![&env, pool_id]);
     assert_eq!(res, Err(Ok(PredifiError::ContractPaused)));
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 8. MAXIMUM ARRAY SIZE LIMITS
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn test_batch_claim_at_max_batch_size_succeeds() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    let user = Address::generate(&env);
+    let max_batch = crate::MAX_BATCH_CLAIM_SIZE as u64;
+    let stake_per_pool = 10i128;
+
+    ctx.token_admin
+        .mint(&user, &(max_batch as i128 * stake_per_pool));
+
+    let mut pool_ids = vec![&env];
+    for _i in 0..max_batch {
+        let pool_id = create_test_pool(&ctx, &env, "Max Batch Pool");
+        ctx.client
+            .place_prediction(&user, &pool_id, &stake_per_pool, &0, &None, &None);
+        pool_ids.push_back(pool_id);
+    }
+
+    env.ledger().with_mut(|l| l.timestamp = 100_001);
+    for i in 0..max_batch {
+        ctx.client
+            .resolve_pool(&ctx.operator, &pool_ids.get(i as u32).unwrap(), &0u32);
+    }
+
+    let results = ctx.client.batch_claim_winnings(&user, &pool_ids);
+
+    assert_eq!(results.len(), max_batch as u32);
+    for i in 0..max_batch {
+        let pid = pool_ids.get(i as u32).unwrap();
+        assert_eq!(results.get(pid).unwrap(), stake_per_pool);
+    }
+    assert_eq!(
+        ctx.token.balance(&user),
+        max_batch as i128 * stake_per_pool,
+        "all max-size batch winnings paid out"
+    );
+}
+
+#[test]
+fn test_batch_claim_above_max_batch_size_fails() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    let user = Address::generate(&env);
+    let max_batch = crate::MAX_BATCH_CLAIM_SIZE as u64;
+
+    // Build a vector of max_batch + 1 IDs (all non-existent, so no pool setup needed)
+    let mut pool_ids = vec![&env];
+    for i in 0..(max_batch + 1) {
+        pool_ids.push_back(900_000u64 + i);
+    }
+
+    let res = ctx.client.try_batch_claim_winnings(&user, &pool_ids);
+    assert_eq!(
+        res,
+        Err(Ok(PredifiError::BatchTooLarge)),
+        "batch exceeding MAX_BATCH_CLAIM_SIZE must be rejected"
+    );
+    assert_eq!(ctx.token.balance(&user), 0, "no tokens moved on rejected batch");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 9. ADDITIONAL PARTIAL FAILURE: UNRESOLVED POOL MIXED WITH CLAIMABLE POOL
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn test_batch_claim_unresolved_pool_does_not_block_claimable_pool() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    let user = Address::generate(&env);
+    ctx.token_admin.mint(&user, &1_000);
+
+    let pool_claimable = create_test_pool(&ctx, &env, "Claimable Pool");
+    let pool_unresolved = create_test_pool(&ctx, &env, "Unresolved Pool");
+
+    ctx.client
+        .place_prediction(&user, &pool_claimable, &250, &0, &None, &None);
+    ctx.client
+        .place_prediction(&user, &pool_unresolved, &350, &0, &None, &None);
+
+    env.ledger().with_mut(|l| l.timestamp = 100_001);
+    // Only resolve the first pool; leave the second unresolved
+    ctx.client.resolve_pool(&ctx.operator, &pool_claimable, &0u32);
+
+    let pool_ids = vec![&env, pool_unresolved, pool_claimable];
+    let results = ctx.client.batch_claim_winnings(&user, &pool_ids);
+
+    assert_eq!(results.len(), 2);
+    assert_eq!(
+        results.get(pool_unresolved).unwrap(),
+        0,
+        "unresolved pool yields 0 in Map"
+    );
+    assert_eq!(
+        results.get(pool_claimable).unwrap(),
+        250,
+        "claimable pool still paid despite unresolved sibling"
+    );
+    assert_eq!(
+        ctx.token.balance(&user),
+        250,
+        "only the claimable pool's winnings were transferred"
+    );
+}
