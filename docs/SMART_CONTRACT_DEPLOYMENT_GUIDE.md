@@ -17,6 +17,7 @@
 6. [Step-by-Step Deployment Commands](#step-by-step-deployment-commands)
    - [Automated Deployment (`scripts/deploy.sh`)](#automated-deployment-scriptsdeploysh)
    - [Manual Step-by-Step CLI Deployment](#manual-step-by-step-cli-deployment)
+   - [Mainnet Initialization Recommendations](#mainnet-initialization-recommendations)
 7. [Contract Initialization Parameters](#contract-initialization-parameters)
 8. [Token Whitelisting](#token-whitelisting)
 9. [Oracle Registration & Price Feeds](#oracle-registration--price-feeds)
@@ -223,6 +224,8 @@ The script outputs a JSON summary file named `deployed_contracts_<network>.json`
 
 If you prefer executing each step manually via the CLI:
 
+> **Switching between networks**: All commands below use `--network testnet` and the `deployer` identity. For mainnet replace `testnet` with `mainnet`, `deployer` with `deployer-mainnet`, and use mainnet-specific addresses (SAC contracts, treasury, oracle). See the [Mainnet Initialization Recommendations](#mainnet-initialization-recommendations) table for suggested parameter values.
+
 #### Step 1: Deploy Access Control Contract
 ```bash
 ACCESS_CONTROL_ID=$(stellar contract deploy \
@@ -285,6 +288,38 @@ stellar contract invoke \
   --fee_bps 100 \
   --resolution_delay 3600 \
   --min_pool_duration 3600 \
+  --max_predictions_per_user 10
+```
+
+#### Mainnet Initialization Recommendations
+
+The table below lists recommended `predifi-contract` initialization values for a production mainnet deployment. All other commands follow the same structure with `--network mainnet` and the `deployer-mainnet` identity.
+
+| Parameter | Testnet (dev) | Mainnet (recommended) | Notes |
+|---|---|---|---|
+| `treasury` | Deployer address (dev convenience) | Dedicated multisig or cold wallet | Never use a hot-wallet address on mainnet. |
+| `fee_bps` | 100 (1%) | 100–250 (1–2.5%) | Higher fees increase protocol revenue; adjust after community governance. |
+| `resolution_delay` | 3600 (1 hour) | 86400 (24 hours) | A longer cooldown gives participants time to dispute incorrect results. |
+| `min_pool_duration` | 3600 (1 hour) | 86400 (24 hours) | Prevents trivially short pools that could be gamed. |
+| `max_predictions_per_user` | 10 | 10–50 | Higher limit reduces friction for active traders; set to `0` for unlimited. |
+
+Mainnet example:
+```bash
+# Set variables for mainnet
+ADMIN_ADDR=$(stellar keys address deployer-mainnet)
+TREASURY_ADDR="GB..."   # Replace with your treasury multisig address
+
+stellar contract invoke \
+  --id "$PREDIFI_ID" \
+  --source deployer-mainnet \
+  --network mainnet \
+  -- \
+  init \
+  --access_control "$ACCESS_CONTROL_ID" \
+  --treasury "$TREASURY_ADDR" \
+  --fee_bps 100 \
+  --resolution_delay 86400 \
+  --min_pool_duration 86400 \
   --max_predictions_per_user 10
 ```
 

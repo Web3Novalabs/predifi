@@ -73,6 +73,7 @@ Authorization: Bearer <jwt_access_token>
 {
   "sub": "GBZXN7PIRZGNMHGA728JAGEL2OC4AHFAXE2XZ2VY5UZWFEXU272K5635",
   "type": "access",
+  "jti": "a3f1e9c2-7b40-4d8e-93a1-2c5f8de70b14",
   "exp": 1774000000,
   "iat": 1773996400,
   "key_version": 0
@@ -83,6 +84,7 @@ Authorization: Bearer <jwt_access_token>
 |-------|------|-------------|
 | `sub` | string | Stellar public address (G... format) of the authenticated user. |
 | `type` | string | Token type: `"access"` for request authorization, `"refresh"` for token rotation. |
+| `jti` | string | Unique token ID (UUID v4). Used for server-side revocation; each token can be invalidated individually without rotating the signing secret. |
 | `exp` | integer | Expiration UNIX timestamp in seconds. |
 | `iat` | integer | Issued-at UNIX timestamp in seconds. |
 | `key_version` | integer | Active key version for rapid server-side key rotation. |
@@ -492,6 +494,7 @@ Retrieve a paginated list of prediction market pools filtered by category, statu
 |-----------|------|----------|---------|-------------|
 | `sort_by` | string | No | `new` | Ordering: `new`, `popular` (total stake), `ending_soon`. |
 | `category` | string | No | - | Category filter e.g. `Crypto`, `Sports`, `Politics`, `Economics`. |
+| `tags` | string | No | - | Comma-separated tag filter. Pools matching any of the supplied tags are included. |
 | `status` | string | No | `active` | Filter by state: `active`, `closed`, `settled`. |
 | `limit` | integer | No | 20 | Page size (1 to 100). |
 | `offset` | integer | No | 0 | Number of rows to skip (0 to 10,000). Values above 10,000 return `400 INVALID_INPUT`. |
@@ -641,7 +644,8 @@ Query platform leaderboards ranked by total betting volume or aggregate winnings
 ##### Query Parameters
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `rank_by` | string | No | `volume` | Ranking mode: `volume` or `winnings`. |
+| `rank_by` | string | No | `volume` | Ranking mode: `volume`, `winnings`, `win_rate`, or `streak`. |
+| `period` | string | No | `all` | Time window: `week`, `month`, or `all`. Ignored when `rank_by=winnings`. |
 | `limit` | integer | No | 20 | Page size (1 to 100). |
 | `offset` | integer | No | 0 | Page offset (0 to 10,000). Values above 10,000 return `400 INVALID_INPUT`. |
 
@@ -988,4 +992,4 @@ openapi-python-client generate --url https://api.predifi.com/api-docs/openapi.js
 ---
 
 **Document Maintained By**: Web3Novalabs Core Engineering  
-**Source Code References**: [openapi.rs](file:///Users/victor/Desktop/Pvsaint/predifi/backend/src/openapi.rs), [ws.rs](file:///Users/victor/Desktop/Pvsaint/predifi/backend/src/ws.rs), [rate_limit.rs](file:///Users/victor/Desktop/Pvsaint/predifi/backend/src/rate_limit.rs), [server.rs](file:///Users/victor/Desktop/Pvsaint/predifi/backend/src/server.rs)
+**Source Code References**: [openapi.rs](../backend/src/openapi.rs), [ws.rs](../backend/src/ws.rs), [rate_limit.rs](../backend/src/rate_limit.rs), [server.rs](../backend/src/server.rs)
