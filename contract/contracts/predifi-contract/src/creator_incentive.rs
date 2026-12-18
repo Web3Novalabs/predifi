@@ -77,7 +77,6 @@ pub struct PoolQualityMetrics {
     pub incentive_claimed: bool,
 }
 
-#[contracttype]
 #[contractevent(topics = ["creator_incentive_config_updated"])]
 #[contracttype(export = false)]
 #[derive(Clone, Debug, Eq, PartialEq)]

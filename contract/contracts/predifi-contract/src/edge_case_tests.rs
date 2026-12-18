@@ -185,7 +185,7 @@ fn test_create_pool_end_time_below_min_duration_is_rejected() {
 /// Placing a prediction at the exact moment `current_time == pool.end_time`
 /// must be rejected — the betting window is half-open `[creation, end_time)`.
 #[test]
-#[should_panic(expected = "Pool has ended")]
+#[should_panic(expected = "Error(Contract, #80)")]
 fn test_place_prediction_at_exact_end_time_is_rejected() {
     let env = Env::default();
     let (client, token_client, token_admin_client, _) = setup(&env);
