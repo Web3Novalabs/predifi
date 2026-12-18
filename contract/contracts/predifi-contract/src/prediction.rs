@@ -1713,16 +1713,26 @@ impl PredifiContract {
     /// | `PoolNotResolved` | Pool is not resolved/canceled | Wait for resolution |
     /// | `AlreadyClaimed` | User already claimed winnings | Check claim status before retrying |
     /// | `InvalidTimestamp` | Claim window expired | Check claim deadline |
-    #[allow(clippy::needless_borrows_for_generic_args)]
-    /// Claim winnings from a resolved pool where the user predicted the correct outcome.
     ///
-    /// # Errors
-    /// - `ContractPaused` if the contract is paused.
+    /// ## Error Summary (as implemented in `claim_winnings_internal`)
+    ///
+    /// - `ContractPaused` if the contract is paused (checked before auth).
     /// - `PoolNotFound` if the pool ID does not exist.
-    /// - `InvalidPoolState` if the pool is not `Resolved`.
-    /// - `AlreadyClaimed` if the user has already claimed for this pool.
-    /// - `TimeConstraintError` if the pool's claim window has expired.
-    /// - `InsufficientBalance` if the user has no prediction on this pool or predicted the wrong outcome.
+    /// - `PoolNotResolved` if the pool is still `Active`, or has not been
+    ///   resolved yet.
+    /// - `AlreadyClaimed` if `DataKey::Claimed(user, pool_id)` is already set.
+    ///   A `SuspiciousDoubleClaimEvent` (`double_claim_attempt`) is published
+    ///   first so monitors can flag repeated attempts.
+    /// - `InvalidTimestamp` if `resolution_timestamp + claim_window_seconds`
+    ///   has passed (or overflows). The whole invocation reverts, so the
+    ///   claimed sentinel written earlier is rolled back.
+    /// - `InvalidAmount` if a payout calculation overflows.
+    ///
+    /// A user with no prediction, a losing prediction, or a pool with zero
+    /// winning stake gets `Ok(0)`, not an error, and no transfer occurs.
+    /// Calling this on a `Canceled` pool refunds the full stake and emits
+    /// `WinningsClaimedEvent` + `RewardClaimedEvent { claim_type: "winnings" }`.
+    #[allow(clippy::needless_borrows_for_generic_args)]
     pub fn claim_winnings(env: Env, user: Address, pool_id: u64) -> Result<i128, PredifiError> {
         Self::require_not_paused(&env)?;
         user.require_auth();
@@ -1972,15 +1982,25 @@ impl PredifiContract {
     /// | INV-5 | Atomic transfers | All validations before any transfers |
     /// | INV-6 | Re-entrancy protection | Guard entered before all checks |
     /// | INV-7 | Positive amounts | `prediction.amount > 0` validated |
-    #[allow(clippy::needless_borrows_for_generic_args)]
-    /// Claim a refund from a cancelled pool.
     ///
-    /// # Errors
-    /// - `ContractPaused` if the contract is paused.
-    /// - `PoolNotFound` if the pool ID does not exist.
-    /// - `InvalidPoolState` if the pool is not `Canceled`.
-    /// - `AlreadyClaimed` if the user has already claimed their refund for this pool.
-    /// - `InsufficientBalance` if the user has no prediction on this pool.
+    /// ## Error Summary (as implemented)
+    ///
+    /// - `ContractPaused` if the contract is paused (checked before auth).
+    /// - `InvalidPoolState` if the pool ID does not exist, **or** the pool is
+    ///   not `Canceled`. (Unlike `claim_winnings`, a missing pool is not
+    ///   reported as `PoolNotFound`.)
+    /// - `AlreadyClaimed` if `DataKey::Claimed(user, pool_id)` is already set.
+    ///   This sentinel is shared with `claim_winnings`, so a stake can be paid
+    ///   out only once through either entry point.
+    /// - `InsufficientBalance` if the user has no prediction on this pool or
+    ///   the recorded stake is not positive.
+    ///
+    /// On success the full stake is transferred with
+    /// `token::Client::transfer(contract -> user)` after
+    /// `validate_token_transfer`, and `RefundClaimedEvent` (`refund_claimed`)
+    /// plus `RewardClaimedEvent { claim_type: "refund" }` are emitted. The
+    /// call runs inside the re-entrancy guard, and no claim window applies.
+    #[allow(clippy::needless_borrows_for_generic_args)]
     pub fn claim_refund(env: Env, user: Address, pool_id: u64) -> Result<i128, PredifiError> {
         Self::require_not_paused(&env)?;
         user.require_auth();
