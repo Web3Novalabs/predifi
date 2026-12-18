@@ -946,6 +946,8 @@ impl PredifiContract {
     ) -> Result<(), PredifiError> {
         Self::require_not_paused(&env)?;
         user.require_auth();
+        // Issue #2295: age-restricted pools require a valid age proof.
+        Self::check_age_gate(&env, &user, pool_id)?;
         // Reject zero or negative stake amounts.
         if amount <= 0 {
             soroban_sdk::panic_with_error!(&env, PredifiError::InvalidAmount);
@@ -983,7 +985,7 @@ impl PredifiContract {
             soroban_sdk::panic_with_error!(&env, PredifiError::InvalidPoolState);
         }
         if env.ledger().timestamp() >= pool.end_time {
-            soroban_sdk::panic_with_error!(&env, PredifiError::PoolExpiryError);
+            soroban_sdk::panic_with_error!(&env, PredifiError::InvalidTimestamp);
         }
 
         // Validate: token must be on the allowed betting whitelist

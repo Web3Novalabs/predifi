@@ -61,12 +61,22 @@ mod batch_claim_winnings_boundary_tests;
 mod treasury;
 mod creator_incentive;
 mod pool_template;
+mod age_verification;
+mod workspace;
+mod sponsors;
+#[cfg(test)]
+mod issues_2295_2296_2297_tests;
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, symbol_short, token,
     Address, Env, IntoVal, String, Symbol, SymbolStr, TryFromVal, Vec,
 };
 
+pub use age_verification::AgeProofRecord;
+pub use sponsors::{SponsorBanner, SponsorReportEntry};
+pub use workspace::{
+    EditConflict, SyncOutcome, Workspace, WorkspaceChange, WorkspaceComment, WorkspaceTask,
+};
 pub use constants::*;
 pub use payouts::{
     calculate_claim_payout, calculate_dynamic_fee, calculate_odds_bps, calculate_protocol_fee,
@@ -159,7 +169,7 @@ pub use pool_template::{
     PoolTemplateSavedEvent,
 };
 pub use creator_incentive::{
-    CreatorIncentiveConfigUpdatedEvent,
+    CreatorIncentiveUpdateEvent,
     CreatorIncentivePaidEvent,
     CreatorStats,
     PoolQualityMetrics,
@@ -390,6 +400,8 @@ pub enum PredifiError {
     /// Issue #1933: `claim_creator_incentive` has already been paid out for
     /// this pool — it can only be claimed once per pool.
     CreatorIncentiveAlreadyPaid = 211,
+    /// Issue #2295: the pool is age-restricted and the user holds no valid age proof.
+    AgeVerificationRequired = 221,
 }
 
 /// Internal storage keys for contract data.
@@ -573,6 +585,33 @@ pub enum DataKey {
     /// Pool quality score cached at resolution time:
     /// `PoolQualityScore(pool_id)` -> `u32`  (0-100)
     PoolQualityScore(u64),
+
+    /// Keys added after this enum reached the 50-case Soroban spec limit
+    /// (Issues #2295, #2296, #2297). See [`ExtKey`].
+    Ext(ExtKey),
+}
+
+/// Storage keys for age verification, workspaces and sponsor banners.
+///
+/// `DataKey` and `PredifiError` are at Soroban's 50-case spec limit, so these
+/// live in a nested enum reached through `DataKey::Ext`.
+#[contracttype]
+#[derive(Clone)]
+pub enum ExtKey {
+    /// Ed25519 public key of the trusted age-proof verifier -> `BytesN<32>`
+    AgeVerifier,
+    /// `PoolMinAge(pool_id)` -> `u32`
+    PoolMinAge(u64),
+    /// `AgeProof(user, pool_id)` -> `AgeProofRecord`
+    AgeProof(Address, u64),
+    /// Workspace ID counter -> `u64`
+    WorkspaceCtr,
+    /// `Workspace(id)` -> `Workspace`
+    Workspace(u64),
+    /// `SponsorBanners(pool_id)` -> `Vec<SponsorBanner>`
+    SponsorBanners(u64),
+    /// `SponsorCurrent(pool_id)` -> `(banner_id, rotated_at)`
+    SponsorCurrent(u64),
 }
 
 // ── Events ───────────────────────────────────────────────────────────────────
