@@ -5,8 +5,9 @@
  *   import { useWallet, WalletProvider, useWalletAddress } from "@/lib/context";
  *   import { useThemeContext, ThemeProvider } from "@/lib/context";
  *
- * Exception: useCurrentUserAddress imports WalletContext directly to avoid a
- * circular dependency (barrel → WalletContext → barrel).
+ * `useCurrentUserAddress` is exported here as the safe (non-throwing) address
+ * selector. Its legacy hook path (`@/lib/hooks/useCurrentUserAddress`) re-exports
+ * from this module for backwards compatibility.
  */
 
 export {
@@ -14,6 +15,7 @@ export {
   WalletProvider,
   useWallet,
   useWalletAddress,
+  useCurrentUserAddress,
   type WalletConnectionState,
 } from "./WalletContext";
 
