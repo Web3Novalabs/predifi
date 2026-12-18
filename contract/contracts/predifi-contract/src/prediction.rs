@@ -1160,8 +1160,10 @@ impl PredifiContract {
                 Self::extend_persistent(&env, &vol_key);
             }
 
-            // Increment participants_count in the pool struct
+            // Increment participants_count in the pool struct and record the
+            // participant address for on-chain mass refunds (#2299).
             pool.participants_count = pool.participants_count.saturating_add(1);
+            Self::record_pool_participant(&env, pool_id, &user);
 
             let count_key = DataKey::UsrPrdCnt(user.clone());
             let count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);

@@ -57,6 +57,12 @@
 
 use tower_governor::key_extractor::{PeerIpKeyExtractor, SmartIpKeyExtractor};
 
+pub use crate::ddos_protection::{
+    block_abusive_ip, check_rate_limit, increment_request_counter, CounterSnapshot,
+    DdosProtectionConfig, IpBlockRecord, RateLimitDecision, RateLimitScope,
+    SlidingWindowRateLimiter, SlidingWindowRule,
+};
+
 /// Rate-limit tier — maps to a `(burst_size, period_secs)` pair.
 #[derive(Clone, Copy, Debug)]
 pub enum RateLimitTier {
