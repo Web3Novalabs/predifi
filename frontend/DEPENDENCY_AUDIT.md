@@ -122,3 +122,12 @@ All dependencies listed in `package.json` at the time were actively used within 
 
 *Audit #955 Date: June 2, 2026*
 *Audit #1408 Date: July 28, 2026*
+
+---
+
+## Issue #2242 Audit Follow-up (March 2026)
+
+- Re-ran frontend dependency audit with `pnpm audit --audit-level=high`; CI continues to enforce this gate in `.github/workflows/frontend-ci.yml`.
+- Confirmed no safe unused-package removals in this pass (`react-is` remains required by the locked `recharts` graph).
+- Added repo-level audit coverage and pinned-version rationale in [`docs/DEPENDENCY_AUDIT.md`](../docs/DEPENDENCY_AUDIT.md), including Rust/Cargo audit status.
+- Dependabot coverage is configured for frontend npm, backend/contract Cargo, and GitHub Actions in `.github/dependabot.yml`.

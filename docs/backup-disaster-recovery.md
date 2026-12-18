@@ -66,10 +66,12 @@ RPO of ≤ 5 minutes is the operational target.
     --copy-tags \
     --region <secondary-region>
   ```
-- **Automated cross-region copies** are handled by an AWS Backup plan in the
-  `terraform/modules/postgres` module: a daily copy job writes to a backup
-  vault in the secondary region with a 35-day retention window, satisfying the
-  Tier 2 RPO.
+- **Automated cross-region copies** should be configured with AWS Backup: a
+  daily plan copies the RDS recovery point to a backup vault in the secondary
+  region with a 35-day retention window (KMS-encrypted in the DR region),
+  satisfying the Tier 2 RPO. The Terraform module currently provisions the
+  primary RDS instance and PITR settings; enable the AWS Backup plan in
+  infrastructure before production cutover.
 - Drift/encryption keys and `PREDIFI_SECRET_KEY` are stored in the secondary
   region's secrets manager so a region failover can decrypt restores.
 
@@ -86,7 +88,8 @@ RPO of ≤ 5 minutes is the operational target.
 
 ## Quarterly recovery test
 
-Scheduled each calendar quarter (tracked in the issue tracker):
+Scheduled each calendar quarter (tracked in the issue tracker). Use
+`scripts/backup-drill.sh` to automate the restore + timing portion.
 
 1. Provision an isolated scratch instance from the latest backup — never from
    production.
@@ -97,6 +100,12 @@ Scheduled each calendar quarter (tracked in the issue tracker):
    schema and seed integrity.
 5. File a report (or post-mortem if a target was missed) and file follow-up
    issues for any gap found.
+
+Example:
+
+```bash
+SOURCE_DB_INSTANCE_IDENTIFIER=predifi-pg TARGET_DB_INSTANCE_IDENTIFIER=predifi-pg-drill-$(date +%Y%m%d) ./scripts/backup-drill.sh
+```
 
 A drill that has not been run within a quarter is itself an incident — raise
 it with the on-call lead.

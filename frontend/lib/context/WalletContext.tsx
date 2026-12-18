@@ -23,8 +23,12 @@
  *   // In any client component:
  *   const { address, connect, disconnect, isConnecting, error } = useWallet();
  *
- *   // When only the address is needed (avoids re-rendering on isConnecting):
+ *   // When only the address is needed and the provider is guaranteed:
  *   const address = useWalletAddress();
+ *
+ *   // When only the address is needed and the provider may be absent
+ *   // (marketing pages / isolated tests):
+ *   const address = useCurrentUserAddress();
  */
 
 import {
@@ -45,8 +49,8 @@ import {
 // ── Context ───────────────────────────────────────────────────────────────────
 
 /**
- * Exported so useCurrentUserAddress can consume it directly without going
- * through the barrel (avoids a circular import).
+ * Exported so consumers can opt into a safe (non-throwing) read without going
+ * through the barrel and without creating import cycles.
  */
 export const WalletContext = createContext<WalletConnectionState | undefined>(
   undefined,
@@ -137,12 +141,31 @@ export function useWallet(): WalletConnectionState {
 /**
  * useWalletAddress — returns only the connected address (or `undefined`).
  *
- * Prefer this over useWallet() in components that only need the address so
- * they skip re-renders triggered by `isConnecting` or `error` changes.
+ * Prefer this over useWallet() in components that only need the address.
+ * Must be used within <WalletProvider>.
  */
 export function useWalletAddress(): string | undefined {
-  const { address } = useWallet();
-  return address ?? undefined;
+  const ctx = useContext(WalletContext);
+  if (ctx === undefined) {
+    throw new Error(
+      "useWalletAddress must be used within a <WalletProvider>. " +
+        "Add <WalletProvider> to your root layout.",
+    );
+  }
+  return ctx.address ?? undefined;
+}
+
+/**
+ * useCurrentUserAddress — returns the connected wallet address.
+ *
+ * Safe variant of the address selector: returns `undefined` when
+ * WalletProvider is not mounted (e.g. marketing pages or isolated tests)
+ * instead of throwing. This is the canonical implementation; the legacy
+ * `@/lib/hooks/useCurrentUserAddress` module re-exports it for compatibility.
+ */
+export function useCurrentUserAddress(): string | undefined {
+  const ctx = useContext(WalletContext);
+  return ctx?.address ?? undefined;
 }
 
 // Re-export the state type so consumers don't need to import from the hook.
