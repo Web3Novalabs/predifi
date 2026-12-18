@@ -1398,5 +1398,13 @@ mod pool_not_found_and_getters_tests;
 #[cfg(test)]
 mod issues_2017_2021_2022_tests;
 #[cfg(test)]
+mod set_fee_bps_boundary_tests;
+#[cfg(test)]
+mod add_token_whitelist_boundary_tests;
+#[cfg(test)]
+mod remove_token_whitelist_boundary_tests;
+#[cfg(test)]
+mod oracle_management_boundary_tests;
+#[cfg(test)]
 mod test;
 
