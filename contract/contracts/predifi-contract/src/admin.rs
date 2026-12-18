@@ -246,6 +246,9 @@ impl PredifiContract {
         if !Self::is_paused(&env) {
             panic!("Contract already unpaused");
         }
+        if Self::is_circuit_breaker_active(&env) {
+            panic!("Circuit breaker active: multi-sig resume_operations required");
+        }
         env.storage().instance().set(&DataKey::Paused, &false);
         Self::extend_instance(&env);
 
