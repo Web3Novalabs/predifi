@@ -65,6 +65,7 @@ mod age_verification;
 mod event_cancellation;
 mod workspace;
 mod sponsors;
+mod upgrade_auction;
 #[cfg(test)]
 mod issues_2295_2296_2297_tests;
 #[cfg(test)]
@@ -80,6 +81,7 @@ pub use event_cancellation::{
     EventCancellationRecord, RefundCompletionStatus, RefundExecutionResult,
 };
 pub use sponsors::{SponsorBanner, SponsorReportEntry};
+pub use upgrade_auction::{UpgradeAuction, UpgradeAuctionStatus, UpgradeBid};
 pub use workspace::{
     EditConflict, SyncOutcome, Workspace, WorkspaceChange, WorkspaceComment, WorkspaceTask,
 };

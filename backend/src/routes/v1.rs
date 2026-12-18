@@ -239,7 +239,7 @@ pub struct SetLogLevelResponse {
 /// The new level is applied immediately and remains in effect until the next
 /// change or a process restart (which reverts to the configured default).
 pub async fn set_log_level(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Json(body): Json<SetLogLevelRequest>,
 ) -> axum::response::Response {
@@ -2483,6 +2483,23 @@ pub fn router(
     // Admin tier — authenticated administrative operations (no public rate limit).
     let admin = Router::new()
         .route("/admin/log-level", patch(set_log_level))
+        .route("/admin/users", get(admin_search_users_handler))
+        .route(
+            "/admin/users/:address/role",
+            patch(admin_update_user_role_handler),
+        )
+        .route(
+            "/admin/users/:address/suspend",
+            post(admin_suspend_user_handler),
+        )
+        .route(
+            "/admin/users/:address/audit-logs",
+            get(admin_user_audit_logs_handler),
+        )
+        .route(
+            "/admin/users/:address/gdpr/anonymize",
+            post(admin_anonymize_user_handler),
+        )
         .with_state(state.clone());
 
     // Light tier — cheap, stateless, polling-friendly endpoints.
@@ -3333,6 +3350,351 @@ pub async fn join_waitlist_handler(
     match crate::waitlist::add_to_waitlist(db, body.name.trim(), &email).await {
         Ok(()) => ApiResponse::success(json!({ "status": "ok" })).into_response(),
         Err(e) => internal_error_response(e),
+    }
+}
+
+// ── Admin user management (#2318) ────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateUserRoleRequest {
+    pub role: crate::admin_users::UserRole,
+    pub actor: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SuspendUserRequest {
+    pub suspend: bool,
+    pub reason: Option<String>,
+    pub suspended_until: Option<chrono::DateTime<chrono::Utc>>,
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AuditLogsQuery {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+fn require_admin_response(
+    headers: &axum::http::HeaderMap,
+    state: &AppState,
+) -> Option<axum::response::Response> {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if has_admin_credential_with_key(headers, state.config.admin_api_key.as_deref()) {
+        None
+    } else {
+        Some(
+            ApiResponse::<()>::error(
+                StatusCode::UNAUTHORIZED,
+                error_codes::UNAUTHORIZED,
+                "invalid or missing admin credentials",
+            )
+            .into_response(),
+        )
+    }
+}
+
+/// `GET /api/v1/admin/users` — search and filter platform user accounts (#2318).
+pub async fn admin_search_users_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    query: Result<Query<crate::admin_users::UserSearchFilter>, QueryRejection>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if let Some(resp) = require_admin_response(&headers, &state) {
+        return resp;
+    }
+
+    let filter = match query_or_invalid(query) {
+        Ok(f) => f,
+        Err(resp) => return resp,
+    };
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match crate::admin_users::search_users(db, &filter).await {
+        Ok(result) => ApiResponse::success(result).into_response(),
+        Err(crate::admin_users::AdminUserError::InvalidInput(msg)) => {
+            ApiResponse::<()>::error(StatusCode::BAD_REQUEST, error_codes::INVALID_INPUT, msg)
+                .into_response()
+        }
+        Err(err) => internal_error_response(err),
+    }
+}
+
+/// `PATCH /api/v1/admin/users/:address/role` — assign or update a user's role (#2318).
+pub async fn admin_update_user_role_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(address): Path<StellarAddress>,
+    Json(body): Json<UpdateUserRoleRequest>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if let Some(resp) = require_admin_response(&headers, &state) {
+        return resp;
+    }
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    let actor = body.actor.as_deref().unwrap_or("admin");
+    match crate::admin_users::update_user_role(
+        db,
+        address.as_str(),
+        body.role,
+        actor,
+        body.reason.as_deref(),
+    )
+    .await
+    {
+        Ok(user) => ApiResponse::success(user).into_response(),
+        Err(crate::admin_users::AdminUserError::InvalidInput(msg)) => {
+            ApiResponse::<()>::error(StatusCode::BAD_REQUEST, error_codes::INVALID_INPUT, msg)
+                .into_response()
+        }
+        Err(err) => internal_error_response(err),
+    }
+}
+
+/// `POST /api/v1/admin/users/:address/suspend` — suspend or reinstate a user account (#2318).
+pub async fn admin_suspend_user_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(address): Path<StellarAddress>,
+    Json(body): Json<SuspendUserRequest>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if let Some(resp) = require_admin_response(&headers, &state) {
+        return resp;
+    }
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    let actor = body.actor.as_deref().unwrap_or("admin");
+    let reason = body.reason.as_deref().unwrap_or("");
+    match crate::admin_users::suspend_user_account(
+        db,
+        address.as_str(),
+        body.suspend,
+        reason,
+        body.suspended_until,
+        actor,
+    )
+    .await
+    {
+        Ok(user) => ApiResponse::success(user).into_response(),
+        Err(crate::admin_users::AdminUserError::InvalidInput(msg)) => {
+            ApiResponse::<()>::error(StatusCode::BAD_REQUEST, error_codes::INVALID_INPUT, msg)
+                .into_response()
+        }
+        Err(err) => internal_error_response(err),
+    }
+}
+
+/// `GET /api/v1/admin/users/:address/audit-logs` — view activity audit logs for a user (#2318).
+pub async fn admin_user_audit_logs_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(address): Path<StellarAddress>,
+    query: Result<Query<AuditLogsQuery>, QueryRejection>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if let Some(resp) = require_admin_response(&headers, &state) {
+        return resp;
+    }
+
+    let params = match query_or_invalid(query) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match crate::admin_users::list_user_audit_logs(
+        db,
+        Some(address.as_str()),
+        params.limit,
+        params.offset,
+    )
+    .await
+    {
+        Ok(logs) => ApiResponse::success(json!({ "logs": logs })).into_response(),
+        Err(crate::admin_users::AdminUserError::InvalidInput(msg)) => {
+            ApiResponse::<()>::error(StatusCode::BAD_REQUEST, error_codes::INVALID_INPUT, msg)
+                .into_response()
+        }
+        Err(err) => internal_error_response(err),
+    }
+}
+
+// ── GDPR export & right-to-deletion compliance (#2311) ───────────────────────
+
+#[derive(Debug, Default, Deserialize)]
+pub struct GdprDeletionRequestBody {
+    pub reason: Option<String>,
+}
+
+/// `GET /api/v1/users/:address/gdpr/export` — export all user data in JSON (#2311).
+pub async fn export_user_data_handler(
+    State(state): State<AppState>,
+    Path(address): Path<StellarAddress>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match crate::gdpr::export_user_data(db, address.as_str()).await {
+        Ok(export) => ApiResponse::success(export).into_response(),
+        Err(crate::gdpr::GdprError::InvalidInput(msg)) => {
+            ApiResponse::<()>::error(StatusCode::BAD_REQUEST, error_codes::INVALID_INPUT, msg)
+                .into_response()
+        }
+        Err(err) => internal_error_response(err),
+    }
+}
+
+/// `POST /api/v1/users/:address/gdpr/deletion-request` — cascading soft-deletion
+/// with anonymized analytics preservation (#2311).
+pub async fn request_data_deletion_handler(
+    State(state): State<AppState>,
+    Path(address): Path<StellarAddress>,
+    body: Option<Json<GdprDeletionRequestBody>>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    let reason = body.and_then(|Json(b)| b.reason);
+    match crate::gdpr::request_data_deletion(
+        db,
+        address.as_str(),
+        &state.config.secret_key,
+        reason.as_deref(),
+    )
+    .await
+    {
+        Ok(result) => ApiResponse::success(result).into_response(),
+        Err(crate::gdpr::GdprError::InvalidInput(msg)) => {
+            ApiResponse::<()>::error(StatusCode::BAD_REQUEST, error_codes::INVALID_INPUT, msg)
+                .into_response()
+        }
+        Err(err) => internal_error_response(err),
+    }
+}
+
+/// `GET /api/v1/users/:address/gdpr/deletion-request` — list deletion request records (#2311).
+pub async fn list_deletion_requests_handler(
+    State(state): State<AppState>,
+    Path(address): Path<StellarAddress>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match crate::gdpr::list_deletion_requests(db, address.as_str()).await {
+        Ok(requests) => ApiResponse::success(json!({ "requests": requests })).into_response(),
+        Err(crate::gdpr::GdprError::InvalidInput(msg)) => {
+            ApiResponse::<()>::error(StatusCode::BAD_REQUEST, error_codes::INVALID_INPUT, msg)
+                .into_response()
+        }
+        Err(err) => internal_error_response(err),
+    }
+}
+
+/// `POST /api/v1/admin/users/:address/gdpr/anonymize` — anonymize historical
+/// analytics records for a user address (Admin only, #2311).
+pub async fn admin_anonymize_user_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(address): Path<StellarAddress>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if let Some(resp) = require_admin_response(&headers, &state) {
+        return resp;
+    }
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match crate::gdpr::anonymize_historical_records(db, address.as_str(), &state.config.secret_key)
+        .await
+    {
+        Ok(summary) => ApiResponse::success(summary).into_response(),
+        Err(crate::gdpr::GdprError::InvalidInput(msg)) => {
+            ApiResponse::<()>::error(StatusCode::BAD_REQUEST, error_codes::INVALID_INPUT, msg)
+                .into_response()
+        }
+        Err(err) => internal_error_response(err),
     }
 }
 
