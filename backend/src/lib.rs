@@ -17,6 +17,7 @@ pub mod jwt;
 pub mod jwt_security;
 pub mod metrics;
 pub mod migration_checks;
+pub mod notification_preferences;
 pub mod notifications;
 pub mod openapi;
 pub mod pool_cache;
