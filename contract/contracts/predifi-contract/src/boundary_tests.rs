@@ -550,6 +550,144 @@ fn upgrade_contract_requires_admin_auth() {
     );
 }
 
+/// An empty (all-zero) WASM hash must be rejected even for a legitimate admin,
+/// and the rejection must leave the contract version untouched so a failed
+/// upgrade can never be mistaken for a successful one.
+#[test]
+fn upgrade_contract_empty_hash_leaves_version_unchanged() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (ac_client, client, _, _, _, _, _, _) = setup(&env);
+
+    let admin = Address::generate(&env);
+    ac_client.grant_role(&admin, &crate::test::ROLE_ADMIN);
+
+    let version_before = client.get_version();
+    let empty_hash = BytesN::from_array(&env, &[0u8; 32]);
+
+    let result = client.try_upgrade_contract(&admin, &empty_hash);
+    assert!(result.is_err(), "an empty WASM hash must be rejected");
+    assert_eq!(
+        client.get_version(),
+        version_before,
+        "version must not change when the upgrade hash is empty"
+    );
+}
+
+/// An arbitrary hash with no uploaded WASM behind it must be rejected, and the
+/// rejection must be identical regardless of which bogus hash is supplied —
+/// there is no "partially valid" hash.
+#[test]
+fn upgrade_contract_rejects_arbitrary_unbacked_hashes() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (ac_client, client, _, _, _, _, _, _) = setup(&env);
+
+    let admin = Address::generate(&env);
+    ac_client.grant_role(&admin, &crate::test::ROLE_ADMIN);
+
+    let version_before = client.get_version();
+    for seed in [0x01u8, 0x7Fu8, 0xAAu8, 0xFFu8] {
+        let hash = BytesN::from_array(&env, &[seed; 32]);
+        assert!(
+            client.try_upgrade_contract(&admin, &hash).is_err(),
+            "unbacked hash 0x{:02X} must be rejected",
+            seed
+        );
+    }
+    assert_eq!(client.get_version(), version_before);
+}
+
+/// A failed upgrade attempt must not disturb the admin role configuration —
+/// the admin must still be able to act (e.g. pause) afterwards.
+#[test]
+fn upgrade_contract_failure_preserves_admin_configuration() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (ac_client, client, _, _, _, _, _, _) = setup(&env);
+
+    let admin = Address::generate(&env);
+    ac_client.grant_role(&admin, &crate::test::ROLE_ADMIN);
+    assert!(ac_client.has_role(&admin, &crate::test::ROLE_ADMIN));
+
+    let hash = BytesN::from_array(&env, &[0x5Au8; 32]);
+    let _ = client.try_upgrade_contract(&admin, &hash);
+
+    assert!(
+        ac_client.has_role(&admin, &crate::test::ROLE_ADMIN),
+        "admin role must survive a failed upgrade attempt"
+    );
+    // The admin must still be able to exercise admin-only paths.
+    client.pause(&admin);
+    assert!(client.is_contract_paused());
+}
+
+/// Multiple active pools with predictions must all survive a failed upgrade
+/// attempt byte-for-byte: pool records, stake totals and prediction records.
+#[test]
+fn upgrade_contract_preserves_multiple_active_pools_and_predictions() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (ac_client, client, token_address, _, token_admin_client, _, _, creator) = setup(&env);
+
+    let admin = Address::generate(&env);
+    ac_client.grant_role(&admin, &crate::test::ROLE_ADMIN);
+
+    let pool_a = make_pool(&env, &client, &creator, &token_address, 1i128, 0i128);
+    let pool_b = make_pool(&env, &client, &creator, &token_address, 1i128, 0i128);
+
+    let staker = Address::generate(&env);
+    token_admin_client.mint(&staker, &1_000i128);
+    client.place_prediction(&staker, &pool_a, &300i128, &0u32, &None, &None);
+    client.place_prediction(&staker, &pool_b, &700i128, &1u32, &None, &None);
+
+    let pool_a_before = client.get_pool(&pool_a);
+    let pool_b_before = client.get_pool(&pool_b);
+    let version_before = client.get_version();
+
+    let hash = BytesN::from_array(&env, &[0x33u8; 32]);
+    let _ = client.try_upgrade_contract(&admin, &hash);
+
+    assert_eq!(client.get_pool(&pool_a), pool_a_before);
+    assert_eq!(client.get_pool(&pool_b), pool_b_before);
+    assert_eq!(client.get_version(), version_before);
+}
+
+/// `migrate_state` must be safe to call when no pools exist at all — an empty
+/// contract is a valid post-upgrade state and migration must not assume data.
+#[test]
+fn migrate_state_succeeds_with_no_pools() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (ac_client, client, _, _, _, _, _, _) = setup(&env);
+
+    let admin = Address::generate(&env);
+    ac_client.grant_role(&admin, &crate::test::ROLE_ADMIN);
+
+    let version_before = client.get_version();
+    assert!(client.try_migrate_state(&admin).is_ok());
+    assert!(client.try_migrate_state(&admin).is_ok());
+    assert_eq!(client.get_version(), version_before);
+}
+
+/// `migrate_state` must preserve the admin role configuration so the admin can
+/// continue operating the contract after migration.
+#[test]
+fn migrate_state_preserves_admin_configuration() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (ac_client, client, _, _, _, _, _, _) = setup(&env);
+
+    let admin = Address::generate(&env);
+    ac_client.grant_role(&admin, &crate::test::ROLE_ADMIN);
+
+    assert!(client.try_migrate_state(&admin).is_ok());
+    assert!(
+        ac_client.has_role(&admin, &crate::test::ROLE_ADMIN),
+        "admin role must survive migrate_state"
+    );
+}
+
 // ─── #1326: update_pool_description ──────────────────────────────────────────
 
 #[test]

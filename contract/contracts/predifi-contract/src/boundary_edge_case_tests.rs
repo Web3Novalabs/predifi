@@ -3315,6 +3315,190 @@ fn test_1518_existing_predictions_remain_valid_after_limit_change() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// Issue #2152 — `set_stake_limits` Boundary & Edge Case Tests
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Helper: create a pool with explicit min/max stake bounds for limit tests.
+fn create_stake_limit_pool(ctx: &TestEnv, min_stake: i128, max_stake: i128) -> u64 {
+    let now = ctx.env.ledger().timestamp();
+    ctx.client.create_pool(
+        &ctx.creator,
+        &(now + 7_200),
+        &ctx.token_address,
+        &2u32,
+        &symbol_short!("Tech"),
+        &PoolConfig {
+            start_time: 0,
+            description: String::from_str(&ctx.env, "Stake limits boundary pool"),
+            metadata_url: String::from_str(&ctx.env, "ipfs://stake-limits"),
+            min_stake,
+            max_stake,
+            max_total_stake: 0i128,
+            min_total_stake: 1i128,
+            initial_liquidity: 0i128,
+            required_resolutions: 1u32,
+            private: false,
+            whitelist_key: None,
+            outcome_descriptions: vec![
+                &ctx.env,
+                String::from_str(&ctx.env, "No"),
+                String::from_str(&ctx.env, "Yes"),
+            ],
+        },
+    )
+}
+
+/// #2152 (a): `min_stake > max_stake` (with max > 0) must be rejected and the
+/// stored limits must remain unchanged.
+#[test]
+fn test_2152_set_stake_limits_min_greater_than_max_rejected() {
+    let env = Env::default();
+    let ctx = TestEnv::new(&env);
+    let pool_id = create_stake_limit_pool(&ctx, 10i128, 100i128);
+
+    let result = ctx
+        .client
+        .try_set_stake_limits(&ctx.operator, &pool_id, &500i128, &100i128);
+    assert!(
+        result.is_err(),
+        "min_stake > max_stake must be rejected"
+    );
+
+    // Stored limits must be untouched after the rejected call.
+    let pool = ctx.client.get_pool(&pool_id);
+    assert_eq!(pool.min_stake, 10, "min_stake must remain 10");
+    assert_eq!(pool.max_stake, 100, "max_stake must remain 100");
+}
+
+/// #2152 (b): both limits set to zero — `min_stake = 0` is invalid, so the
+/// call must be rejected and the stored config must be unchanged.
+#[test]
+fn test_2152_set_stake_limits_both_zero_rejected_and_config_unchanged() {
+    let env = Env::default();
+    let ctx = TestEnv::new(&env);
+    let pool_id = create_stake_limit_pool(&ctx, 10i128, 100i128);
+
+    let result = ctx
+        .client
+        .try_set_stake_limits(&ctx.operator, &pool_id, &0i128, &0i128);
+    assert!(
+        result.is_err(),
+        "min_stake = 0 must be rejected"
+    );
+
+    let pool = ctx.client.get_pool(&pool_id);
+    assert_eq!(pool.min_stake, 10, "min_stake must remain 10");
+    assert_eq!(pool.max_stake, 100, "max_stake must remain 100");
+}
+
+/// #2152 (c): both limits set to `i128::MAX` must be accepted and stored
+/// exactly without arithmetic overflow.
+#[test]
+fn test_2152_set_stake_limits_both_i128_max_accepted() {
+    let env = Env::default();
+    let ctx = TestEnv::new(&env);
+    let pool_id = create_stake_limit_pool(&ctx, 10i128, 100i128);
+
+    ctx.client
+        .set_stake_limits(&ctx.operator, &pool_id, &i128::MAX, &i128::MAX);
+
+    let pool = ctx.client.get_pool(&pool_id);
+    assert_eq!(pool.min_stake, i128::MAX, "min_stake must be i128::MAX");
+    assert_eq!(pool.max_stake, i128::MAX, "max_stake must be i128::MAX");
+}
+
+/// #2152 (d): changing limits while predictions are active must succeed and
+/// persist the new limits.
+#[test]
+fn test_2152_set_stake_limits_while_predictions_active_succeeds() {
+    let env = Env::default();
+    let ctx = TestEnv::new(&env);
+    let pool_id = create_stake_limit_pool(&ctx, 10i128, 100i128);
+
+    let user = Address::generate(&env);
+    ctx.stake(&user, pool_id, 50, 0);
+
+    // Change limits while the prediction is active.
+    ctx.client
+        .set_stake_limits(&ctx.operator, &pool_id, &25i128, &250i128);
+
+    let pool = ctx.client.get_pool(&pool_id);
+    assert_eq!(pool.min_stake, 25, "min_stake must be updated to 25");
+    assert_eq!(pool.max_stake, 250, "max_stake must be updated to 250");
+}
+
+/// #2152 (e): an existing prediction placed under the old limits must remain
+/// unchanged and claimable after the limits are tightened, while new
+/// predictions must respect the new limits.
+#[test]
+fn test_2152_existing_prediction_valid_after_limit_change() {
+    let env = Env::default();
+    let ctx = TestEnv::new(&env);
+    let pool_id = create_stake_limit_pool(&ctx, 10i128, 100i128);
+
+    // Place a prediction under the old limits (stake = 50).
+    let early_user = Address::generate(&env);
+    ctx.stake(&early_user, pool_id, 50, 0);
+
+    let prediction_before = ctx
+        .client
+        .get_prediction(&early_user, &pool_id)
+        .expect("prediction must exist before limit change");
+    assert_eq!(prediction_before.amount, 50, "prediction amount must be 50");
+
+    // Tighten the limits so the existing stake is now below the new minimum.
+    ctx.client
+        .set_stake_limits(&ctx.operator, &pool_id, &200i128, &500i128);
+
+    // The existing prediction record must be unchanged.
+    let prediction_after = ctx
+        .client
+        .get_prediction(&early_user, &pool_id)
+        .expect("existing prediction must remain valid after limit change");
+    assert_eq!(
+        prediction_after.amount, prediction_before.amount,
+        "existing prediction amount must be unchanged"
+    );
+    assert_eq!(
+        prediction_after.outcome, prediction_before.outcome,
+        "existing prediction outcome must be unchanged"
+    );
+
+    // New predictions must respect the new limits: below min is rejected.
+    let new_user = Address::generate(&env);
+    ctx.token_admin.mint(&new_user, &100);
+    let below_min = ctx
+        .client
+        .try_place_prediction(&new_user, &pool_id, &100i128, &0u32, &None, &None);
+    assert!(
+        below_min.is_err(),
+        "new prediction below updated min_stake must be rejected"
+    );
+
+    // A new prediction within the new limits must succeed.
+    ctx.token_admin.mint(&new_user, &300);
+    ctx.client
+        .place_prediction(&new_user, &pool_id, &300i128, &0u32, &None, &None);
+
+    // Resolve the pool and verify the early user's prediction is still claimable.
+    ctx.advance_time(7_201);
+    ctx.client.resolve_pool(&ctx.operator, &pool_id, &0u32);
+
+    let bal_before = ctx.token.balance(&early_user);
+    let payout = ctx.client.claim_winnings(&early_user, &pool_id);
+    let bal_after = ctx.token.balance(&early_user);
+    assert!(
+        payout > 0,
+        "existing prediction must remain claimable after limit change"
+    );
+    assert_eq!(
+        bal_after - bal_before,
+        payout,
+        "early user balance must increase by the payout amount"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // Issue #1524 — `update_referrer` Advanced Boundary & Edge Case Tests
 // ═══════════════════════════════════════════════════════════════════════════
 
