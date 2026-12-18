@@ -5,6 +5,7 @@
 //! handlers live here so both binaries (and the test suite) share a single
 //! source of truth.
 
+pub mod admin_users;
 pub mod auth_challenge;
 pub mod cache_warmer;
 pub mod config;
@@ -12,6 +13,7 @@ pub mod constants;
 pub mod db;
 pub mod email;
 pub mod errors;
+pub mod gdpr;
 pub mod health;
 pub mod jwt;
 pub mod jwt_security;
