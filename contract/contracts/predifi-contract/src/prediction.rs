@@ -1168,7 +1168,10 @@ impl PredifiContract {
             env.storage().persistent().set(&index_key, &pool_id);
             Self::extend_persistent(&env, &index_key);
 
-            env.storage().persistent().set(&count_key, &(count + 1));
+            env.storage().persistent().set(
+                &count_key,
+                &count.checked_add(1).expect("user prediction counter overflow"),
+            );
             Self::extend_persistent(&env, &count_key);
         }
 
@@ -1283,8 +1286,15 @@ impl PredifiContract {
                 None => return Ok(0),
             };
 
-            env.storage().persistent().set(&claimed_key, &true);
-            Self::bump_ttl(env, &claimed_key);
+            // EFFECTS helper: the claimed flag is written only after every
+            // check that can return `Err` has passed. `batch_claim_winnings`
+            // swallows per-pool errors (`unwrap_or(0)`), so a flag written
+            // before a failing check would NOT be rolled back and would lock
+            // the user out of a pool they never actually claimed (#2183).
+            let mark_claimed = || {
+                env.storage().persistent().set(&claimed_key, &true);
+                Self::bump_ttl(env, &claimed_key);
+            };
 
             if pool.state == MarketState::Canceled {
                 // Validate token transfer before sending refund
@@ -1295,6 +1305,9 @@ impl PredifiContract {
                     user,
                     prediction.amount,
                 )?;
+
+                // EFFECTS before INTERACTIONS
+                mark_claimed();
 
                 let token_client = token::Client::new(env, &pool.token);
                 token_client.transfer(&env.current_contract_address(), user, &prediction.amount);
@@ -1336,12 +1349,14 @@ impl PredifiContract {
             }
 
             if prediction.outcome != pool.outcome {
+                mark_claimed();
                 return Ok(0);
             }
 
             let winning_stake = Self::get_outcome_stake(env.clone(), pool_id, pool.outcome);
 
             if winning_stake == 0 {
+                mark_claimed();
                 return Ok(0);
             }
 
@@ -1365,8 +1380,9 @@ impl PredifiContract {
 
             assert!(winnings <= pool.total_stake, "Winnings exceed total stake");
 
-            let token_client = token::Client::new(env, &pool.token);
-
+            // CHECKS (continued): compute and validate every outgoing transfer
+            // before any state is written or any token is moved.
+            let mut referral_payout: Option<(Address, i128)> = None;
             let referrer_key = DataKey::Referrer(user.clone(), pool_id);
             if let Some(referrer) = env.storage().persistent().get::<_, Address>(&referrer_key) {
                 Self::extend_persistent(env, &referrer_key);
@@ -1380,7 +1396,6 @@ impl PredifiContract {
                     )
                     .map_err(|_| PredifiError::InvalidAmount)?;
                     if referral_amount > 0 {
-                        // Validate referral token transfer before execution
                         Self::validate_token_transfer(
                             env,
                             &pool.token,
@@ -1388,25 +1403,12 @@ impl PredifiContract {
                             &referrer,
                             referral_amount,
                         )?;
-
-                        token_client.transfer(
-                            &env.current_contract_address(),
-                            &referrer,
-                            &referral_amount,
-                        );
-                        ReferralPaidEvent {
-                            pool_id,
-                            referrer: referrer.clone(),
-                            referred_user: user.clone(),
-                            amount: referral_amount,
-                        }
-                        .publish(env);
+                        referral_payout = Some((referrer, referral_amount));
                     }
                 }
             }
 
             if winnings > 0 {
-                // Validate main winnings transfer before execution
                 Self::validate_token_transfer(
                     env,
                     &pool.token,
@@ -1414,7 +1416,26 @@ impl PredifiContract {
                     user,
                     winnings,
                 )?;
+            }
 
+            // EFFECTS: all fallible checks passed — record the claim.
+            mark_claimed();
+
+            // INTERACTIONS: external token calls happen last.
+            let token_client = token::Client::new(env, &pool.token);
+
+            if let Some((referrer, referral_amount)) = referral_payout {
+                token_client.transfer(&env.current_contract_address(), &referrer, &referral_amount);
+                ReferralPaidEvent {
+                    pool_id,
+                    referrer,
+                    referred_user: user.clone(),
+                    amount: referral_amount,
+                }
+                .publish(env);
+            }
+
+            if winnings > 0 {
                 token_client.transfer(&env.current_contract_address(), user, &winnings);
             }
 

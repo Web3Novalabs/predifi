@@ -198,7 +198,8 @@ pub fn calculate_odds_bps(outcome_stake: i128, total_stake: i128) -> u64 {
     total_stake
         .checked_mul(10_000)
         .and_then(|v| v.checked_div(outcome_stake))
-        .unwrap_or(0) as u64
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0)
 }
 
 /// Validate that a fee basis points value is within the allowed range (INV-6).

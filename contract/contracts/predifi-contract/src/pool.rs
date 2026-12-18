@@ -655,12 +655,20 @@ impl PredifiContract {
 
         env.storage()
             .persistent()
-            .set(&category_count_key, &(category_count + 1));
+            .set(
+                &category_count_key,
+                &category_count
+                    .checked_add(1)
+                    .expect("category pool counter overflow"),
+            );
         Self::bump_ttl(&env, &category_count_key);
 
         env.storage()
             .instance()
-            .set(&DataKey::PoolIdCtr, &(pool_id + 1));
+            .set(
+                &DataKey::PoolIdCtr,
+                &pool_id.checked_add(1).expect("pool id counter overflow"),
+            );
         Self::extend_instance(&env);
 
         PoolCreatedEvent {
@@ -1852,7 +1860,9 @@ impl PredifiContract {
         // Increment total number of votes cast for this pool
         let total_votes_key = DataKey::ResTotal(pool_id);
         let total_votes: u32 = env.storage().temporary().get(&total_votes_key).unwrap_or(0);
-        let new_total_votes = total_votes + 1;
+        let new_total_votes = total_votes
+            .checked_add(1)
+            .expect("resolution vote counter overflow");
         env.storage()
             .temporary()
             .set(&total_votes_key, &new_total_votes);
@@ -1865,7 +1875,9 @@ impl PredifiContract {
             .temporary()
             .get(&outcome_votes_key)
             .unwrap_or(0);
-        let new_outcome_votes = outcome_votes + 1;
+        let new_outcome_votes = outcome_votes
+            .checked_add(1)
+            .expect("outcome vote counter overflow");
         env.storage()
             .temporary()
             .set(&outcome_votes_key, &new_outcome_votes);

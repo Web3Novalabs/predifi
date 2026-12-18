@@ -609,12 +609,20 @@ impl PriceFeedAdapter {
         }
 
         // Check if price data is too old
-        if current_time > feed.timestamp + config.max_price_age {
+        if current_time > feed.timestamp.saturating_add(config.max_price_age) {
             return false;
         }
 
-        // Check confidence ratio
-        let confidence_ratio = (feed.confidence * 10000) / feed.price;
+        // Check confidence ratio. Overflow or a non-positive price is treated
+        // as invalid data rather than panicking (#2184 / #2186).
+        let confidence_ratio = match feed
+            .confidence
+            .checked_mul(10_000)
+            .and_then(|v| v.checked_div(feed.price))
+        {
+            Some(r) if feed.price > 0 => r,
+            _ => return false,
+        };
         if confidence_ratio > config.min_confidence_ratio as i128 {
             return false;
         }

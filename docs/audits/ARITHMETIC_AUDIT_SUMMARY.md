@@ -723,3 +723,34 @@ fn track_referred_volume_safe(
 **Audit Status**: ✅ Complete  
 **Security Level**: HIGH ✅  
 **Production Ready**: YES (with 1 minor fix) ✅
+
+---
+
+## Re-audit (issue #2184)
+
+Re-checked every arithmetic site in `lib.rs`, `payouts.rs`, `prediction.rs`,
+`pool.rs`, `oracle.rs` and `price_feed.rs` against the current tree.
+
+**Payout path — no change needed.** `calculate_claim_payout`,
+`calculate_protocol_fee`, `calculate_winnings` and `calculate_referral_amount`
+(`payouts.rs`) all go through `SafeMath::percentage` / `calculate_share` /
+`proportion` or `checked_*`, reject negative inputs and `fee_bps > 10_000`, and
+enforce INV-4 (`winnings <= pool_total_stake`). `claim_winnings_internal`
+surfaces any failure as `InvalidAmount`.
+
+**Remaining raw operators (now converted):**
+
+| Location | Before | After |
+|----------|--------|-------|
+| `lib.rs` `add_to_active_index` | `count + 1` | `checked_add(1)` |
+| `prediction.rs` user prediction index | `count + 1` | `checked_add(1)` |
+| `pool.rs` category counter / `PoolIdCtr` | `category_count + 1`, `pool_id + 1` | `checked_add(1)` |
+| `pool.rs` resolution vote counters | `total_votes + 1`, `outcome_votes + 1` | `checked_add(1)` |
+| `payouts.rs` `calculate_odds_bps` | `... as u64` (silent truncation) | `u64::try_from(..).ok()` |
+| `price_feed.rs` `is_price_valid` | `timestamp + max_price_age`, `confidence * 10000 / price` | `saturating_add`, `checked_mul`/`checked_div` (overflow => invalid, not panic) |
+
+Counters were already safe at runtime because `[profile.release]` sets
+`overflow-checks = true` (overflow panics instead of wrapping); the change makes
+the intent explicit and consistent with the SafeMath policy. `remove_from_active_index`'s
+`count - 1` is guarded by the preceding `count == 0` early return.
+
