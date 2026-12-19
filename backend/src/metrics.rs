@@ -101,6 +101,12 @@ pub struct Metrics {
     pub worker_queue_depth: Gauge,
     /// Current number of jobs in the worker dead-letter queue (DLQ).
     pub worker_dlq_depth: Gauge,
+
+    // ── Bitrate streaming ────────────────────────────────────────────────────
+    /// Total buffering events recorded.
+    pub buffering_events_total: prometheus::Counter,
+    /// Total bitrate switch events recorded.
+    pub bitrate_switches_total: prometheus::Counter,
 }
 
 /// Type alias for a reference-counted [`Metrics`] instance shared across handlers.
@@ -346,6 +352,17 @@ impl Metrics {
             "Current number of jobs in the worker dead-letter queue (DLQ).",
         ))?;
 
+        // ── Bitrate streaming ─────────────────────────────────────────────────
+        let buffering_events_total = prometheus::Counter::with_opts(Opts::new(
+            "app_buffering_events_total",
+            "Total buffering events recorded for adaptive bitrate analysis.",
+        ))?;
+
+        let bitrate_switches_total = prometheus::Counter::with_opts(Opts::new(
+            "app_bitrate_switches_total",
+            "Total bitrate tier switch events recorded.",
+        ))?;
+
         // ── Register all metrics ──────────────────────────────────────────────
         registry.register(Box::new(http_requests_total.clone()))?;
         registry.register(Box::new(http_request_duration_seconds.clone()))?;
@@ -380,6 +397,8 @@ impl Metrics {
         registry.register(Box::new(prediction_volume_window_stroops.clone()))?;
         registry.register(Box::new(worker_queue_depth.clone()))?;
         registry.register(Box::new(worker_dlq_depth.clone()))?;
+        registry.register(Box::new(buffering_events_total.clone()))?;
+        registry.register(Box::new(bitrate_switches_total.clone()))?;
 
         Ok(Self {
             registry,
@@ -416,6 +435,8 @@ impl Metrics {
             prediction_volume_window_stroops,
             worker_queue_depth,
             worker_dlq_depth,
+            buffering_events_total,
+            bitrate_switches_total,
         })
     }
 
@@ -425,6 +446,16 @@ impl Metrics {
     pub fn record_worker_queue_depth(&self, queue_depth: usize, dlq_depth: usize) {
         self.worker_queue_depth.set(queue_depth as f64);
         self.worker_dlq_depth.set(dlq_depth as f64);
+    }
+
+    /// Record a buffering event for adaptive bitrate analysis.
+    pub fn increment_buffering_event(&self) {
+        self.buffering_events_total.inc();
+    }
+
+    /// Record a bitrate switch event.
+    pub fn increment_bitrate_switch(&self) {
+        self.bitrate_switches_total.inc();
     }
 
     /// Record the outcome of a price-cache refresh attempt.

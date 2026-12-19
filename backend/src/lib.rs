@@ -16,6 +16,7 @@ pub mod email;
 pub mod errors;
 pub mod gdpr;
 pub mod health;
+pub mod ipfs;
 pub mod jwt;
 pub mod jwt_security;
 pub mod metrics;
