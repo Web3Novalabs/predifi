@@ -11,13 +11,9 @@
 -- data for it. This migration adds the missing columns so the indexer can
 -- persist them and the API can return them.
 --
--- NOTE on version numbering: this repo currently has two pairs of migration
--- files sharing the same leading version number (004_creator_incentives_...
--- / 004_enhance_schema_precision, and 009_add_predictions_indexes /
--- 009_create_user_statistics). That pre-existing collision is left alone
--- here (renumbering already-applied migrations is unsafe without access to
--- a deployed `_sqlx_migrations` history) — 012 is simply the next version
--- number that is not already in use.
+-- Version 019 is used because earlier migration files had duplicate SQLx
+-- version prefixes. This repository has not deployed those migrations, so
+-- assigning unique versions keeps the migration history executable.
 
 ALTER TABLE pools
     ADD COLUMN IF NOT EXISTS options_count INTEGER NOT NULL DEFAULT 2,

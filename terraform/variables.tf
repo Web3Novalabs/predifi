@@ -162,3 +162,9 @@ variable "monitoring_allowed_cidrs" {
   description = "CIDRs allowed to reach Grafana/Prometheus UI (prefer VPN/bastion)."
   default     = []
 }
+
+variable "monitoring_alert_webhook_url" {
+  type        = string
+  description = "Webhook endpoint Alertmanager posts alert notifications to."
+  default     = "http://127.0.0.1:9000/alerts"
+}

@@ -118,7 +118,9 @@ use crate::{
     DEFAULT_GLOBAL_MIN_STAKE,
     DEFAULT_PREDICTION_COOLDOWN_SECONDS,
     FEE_CHANGE_TIMELOCK_SECONDS,
+    MAX_FEE_TIERS,
     MAX_CLAIM_WINDOW,
+    MAX_POOL_DURATION,
     MAX_RESOLUTION_DELAY,
     MIN_CLAIM_WINDOW,
 };
@@ -243,6 +245,9 @@ impl PredifiContract {
         }
         if !Self::is_paused(&env) {
             panic!("Contract already unpaused");
+        }
+        if Self::is_circuit_breaker_active(&env) {
+            panic!("Circuit breaker active: multi-sig resume_operations required");
         }
         env.storage().instance().set(&DataKey::Paused, &false);
         Self::extend_instance(&env);
@@ -545,6 +550,10 @@ impl PredifiContract {
         admin.require_auth();
         Self::require_admin_role(&env, &admin, "set_min_pool_duration")?;
 
+        if duration > MAX_POOL_DURATION {
+            return Err(PredifiError::InvalidData);
+        }
+
         let mut config = Self::get_config(&env);
         config.min_pool_duration = duration;
         env.storage().instance().set(&DataKey::Config, &config);
@@ -572,7 +581,9 @@ impl PredifiContract {
         Self::require_not_paused(&env)?;
         admin.require_auth();
         Self::require_admin_role(&env, &admin, "set_min_stake")?;
-        assert!(amount > 0, "min_stake must be greater than zero");
+        if amount <= 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
 
         let mut config = Self::get_config(&env);
         config.min_stake = amount;
@@ -816,6 +827,32 @@ impl PredifiContract {
         }
 
         whitelist
+    }
+
+    /// Check whether each address in `tokens` is currently whitelisted.
+    ///
+    /// Returns a `Vec<bool>` of the same length as `tokens`, where `true`
+    /// means that token is on the whitelist. This batch query saves the caller
+    /// N round-trips when checking many tokens at once.
+    ///
+    /// # Errors
+    /// * `InvalidData` — `tokens` is empty or exceeds 100 entries.
+    pub fn batch_check_token_whitelist(
+        env: Env,
+        tokens: Vec<Address>,
+    ) -> Result<Vec<bool>, PredifiError> {
+        const MAX_BATCH_SIZE: u32 = 100;
+        let batch_size = tokens.len();
+        if batch_size == 0 || batch_size > MAX_BATCH_SIZE {
+            return Err(PredifiError::InvalidData);
+        }
+
+        let mut results = Vec::new(&env);
+        for token in tokens.iter() {
+            let key = DataKey::TokenWl(token.clone());
+            results.push_back(env.storage().persistent().has(&key));
+        }
+        Ok(results)
     }
 
     /// Upgrade the contract Wasm code. Only callable by Admin (role 0).
@@ -1275,6 +1312,17 @@ impl PredifiContract {
         Ok(results)
     }
 
+    /// Set the dynamic fee tiers (Admin only).
+    ///
+    /// # Validation
+    /// - `tiers.len()` must not exceed [`MAX_FEE_TIERS`]; otherwise
+    ///   `PredifiError::InvalidData` is returned.
+    /// - Tiers must be sorted by strictly increasing `stake_threshold`
+    ///   (no duplicates); otherwise `PredifiError::InvalidData` is returned.
+    /// - Each tier's `fee_bps` must be `<= 10_000`; otherwise
+    ///   `PredifiError::InvalidFeeBps` is returned.
+    ///
+    /// An empty vector is valid and clears all tiers.
     pub fn set_fee_tiers(
         env: Env,
         admin: Address,
@@ -1284,19 +1332,21 @@ impl PredifiContract {
         admin.require_auth();
         Self::require_admin_role(&env, &admin, "set_fee_tiers")?;
 
-        for i in 0..tiers.len() {
-            if let Some(tier) = tiers.get(i) {
-                if tier.fee_bps > 10_000 {
-                    return Err(PredifiError::InvalidFeeBps);
-                }
-                if i > 0 {
-                    if let Some(prev) = tiers.get(i - 1) {
-                        if tier.stake_threshold <= prev.stake_threshold {
-                            return Err(PredifiError::InvalidFeeBps);
-                        }
-                    }
+        if tiers.len() > MAX_FEE_TIERS {
+            return Err(PredifiError::InvalidData);
+        }
+
+        let mut prev_threshold: Option<i128> = None;
+        for tier in tiers.iter() {
+            if tier.fee_bps > 10_000 {
+                return Err(PredifiError::InvalidFeeBps);
+            }
+            if let Some(prev) = prev_threshold {
+                if tier.stake_threshold <= prev {
+                    return Err(PredifiError::InvalidData);
                 }
             }
+            prev_threshold = Some(tier.stake_threshold);
         }
 
         env.storage().persistent().set(&DataKey::FeeTiers, &tiers);

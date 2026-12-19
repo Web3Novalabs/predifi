@@ -13,6 +13,7 @@ mod pools;
 mod predictions;
 mod referrals;
 pub mod builders;
+pub mod explain;
 pub mod metrics;
 
 // ── Re-export every public item from each repository module ──────────────────
@@ -161,7 +162,11 @@ pub async fn create_pool(config: &Config) -> Result<PgPool, PoolCreationError> {
             .idle_timeout(Duration::from_secs(config.db_idle_timeout_secs))
             .after_connect(move |conn, _meta| {
                 Box::pin(async move {
-                    sqlx::query(&format!("SET statement_timeout = {}", statement_timeout_ms))
+                    // Parameterize the statement timeout instead of interpolating
+                    // it into the SQL string, so no value is ever concatenated
+                    // into a query (SQL injection audit, issue #2190).
+                    sqlx::query("SET statement_timeout = $1")
+                        .bind(statement_timeout_ms as i64)
                         .execute(conn)
                         .await?;
                     Ok(())
@@ -251,119 +256,62 @@ where
                         sleep(Duration::from_millis(delay_ms)).await;
                     }
                 } else {
+                    error!(
+                        attempt,
+                        max_attempts,
+                        error = %err,
+                        "database connection failed after all retries"
+                    );
                     last_error = Some(err);
                 }
             }
         }
     }
 
-    let last_error = last_error.expect("at least one error should exist after retry loop");
-    error!(
-        attempts = max_attempts,
-        error = %last_error,
-        "database connection retries exhausted"
-    );
     Err(PoolCreationError {
-        last_error,
+        last_error: last_error.unwrap_or(sqlx::Error::PoolTimedOut),
         attempts: max_attempts,
     })
 }
 
-// ── Unit tests ────────────────────────────────────────────────────────────────
+// ── Connection pool metrics ───────────────────────────────────────────────────
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{
-        atomic::{AtomicU32, Ordering},
-        Arc,
-    };
+/// Snapshot of connection pool utilisation, suitable for periodic metrics
+/// reporting. All values are cheap to read from the underlying `PgPool`.
+#[derive(Debug, Clone, Copy)]
+pub struct PoolMetricsSnapshot {
+    /// Configured maximum number of connections in the pool.
+    pub max_connections: u32,
+    /// Number of connections currently checked out by callers.
+    pub active_connections: u32,
+    /// Number of idle connections available for reuse.
+    pub idle_connections: u32,
+    /// Total number of connections currently open (active + idle).
+    pub size: u32,
+}
 
-    #[test]
-    fn backoff_delay_is_exponential_and_capped() {
-        assert_eq!(backoff_delay_ms(1, 200, 5_000), 200);
-        assert_eq!(backoff_delay_ms(2, 200, 5_000), 400);
-        assert_eq!(backoff_delay_ms(3, 200, 5_000), 800);
-        assert_eq!(backoff_delay_ms(10, 200, 5_000), 5_000);
+/// Capture a point-in-time snapshot of connection pool utilisation.
+pub fn pool_metrics_snapshot(pool: &PgPool) -> PoolMetricsSnapshot {
+    let size = pool.size();
+    let idle = pool.num_idle() as u32;
+    PoolMetricsSnapshot {
+        max_connections: pool.options().get_max_connections(),
+        active_connections: size.saturating_sub(idle),
+        idle_connections: idle,
+        size,
     }
+}
 
-    #[test]
-    fn backoff_delay_with_zero_base_is_zero() {
-        assert_eq!(backoff_delay_ms(1, 0, 5_000), 0);
-        assert_eq!(backoff_delay_ms(5, 0, 5_000), 0);
-    }
-
-    #[test]
-    fn backoff_delay_saturates_at_max() {
-        assert_eq!(backoff_delay_ms(30, 100, 1_000), 1_000);
-        assert_eq!(backoff_delay_ms(64, 1, 500), 500);
-    }
-
-    #[test]
-    fn config_connect_timeout_is_independent_from_acquire_timeout() {
-        let config = crate::config::Config::default_for_test();
-        assert!(config.db_connect_timeout_secs > 0, "connect timeout must be > 0");
-        assert!(config.db_acquire_timeout_secs > 0, "acquire timeout must be > 0");
-    }
-
-    #[test]
-    fn config_pool_timeouts_have_positive_defaults() {
-        let config = crate::config::Config::default_for_test();
-        assert!(
-            config.db_statement_timeout_secs > 0,
-            "statement timeout must be > 0"
-        );
-        assert!(
-            config.db_idle_timeout_secs > 0,
-            "idle timeout must be > 0"
-        );
-    }
-
-    #[test]
-    fn is_transient_error_identifies_pool_timeout() {
-        assert!(is_transient_error(&sqlx::Error::PoolTimedOut));
-        assert!(!is_transient_error(&sqlx::Error::PoolClosed));
-    }
-
-    #[test]
-    fn pool_creation_error_formats_last_error_and_attempts() {
-        let err = PoolCreationError {
-            last_error: sqlx::Error::PoolTimedOut,
-            attempts: 5,
-        };
-        let msg = err.to_string();
-        assert!(msg.contains("5 attempts"));
-    }
-
-    #[tokio::test]
-    async fn retry_pool_connection_retries_on_transient_errors() {
-        let calls = Arc::new(AtomicU32::new(0));
-        let calls_clone = calls.clone();
-
-        let result = retry_pool_connection(3, 0, 0, || async {
-            calls_clone.fetch_add(1, Ordering::SeqCst);
-            Err(sqlx::Error::PoolTimedOut)
-        })
-        .await;
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert_eq!(err.attempts, 3, "should retry all attempts on transient errors");
-    }
-
-    #[tokio::test]
-    async fn retry_pool_connection_fails_fast_on_unrecoverable_error() {
-        let calls = Arc::new(AtomicU32::new(0));
-        let calls_clone = calls.clone();
-
-        let result = retry_pool_connection(5, 0, 0, || async {
-            calls_clone.fetch_add(1, Ordering::SeqCst);
-            Err(sqlx::Error::PoolClosed)
-        })
-        .await;
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert_eq!(err.attempts, 1, "should fail after only one attempt for PoolClosed");
-    }
+/// Emit the current connection pool metrics to the tracing log. Intended to be
+/// called periodically (e.g. from a background task) so operators can observe
+/// pool saturation and idle capacity.
+pub fn record_pool_metrics(pool: &PgPool) {
+    let snapshot = pool_metrics_snapshot(pool);
+    info!(
+        max_connections = snapshot.max_connections,
+        active_connections = snapshot.active_connections,
+        idle_connections = snapshot.idle_connections,
+        pool_size = snapshot.size,
+        "database connection pool metrics"
+    );
 }

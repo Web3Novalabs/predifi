@@ -28,6 +28,9 @@ const DEFAULT_REDIS_REQUIRED: bool = false;
 /// TTL (10s, see `crate::pool_cache::POOL_CACHE_TTL`) per
 /// `PoolCache::with_negative_ttl`'s contract.
 const DEFAULT_POOL_NEGATIVE_CACHE_TTL_SECS: u64 = 5;
+/// Positive-entry TTL of the pool cache (`crate::pool_cache::POOL_CACHE_TTL`);
+/// the negative TTL must stay strictly below it.
+const POOL_CACHE_POSITIVE_TTL_SECS: u64 = 10;
 const DEFAULT_SECRET_KEY: &str = "predifi-dev-secret-do-not-use-in-production-32";
 const DEFAULT_APP_ENV: &str = "development";
 const DEFAULT_INDEXER_MAX_BATCH_SIZE: usize = crate::constants::DEFAULT_INDEXER_MAX_BATCH_SIZE;
@@ -115,6 +118,11 @@ pub struct Config {
     pub referral_fee_bps: u32,
     /// Stellar Soroban RPC endpoint URL (default: testnet).
     pub stellar_rpc_url: String,
+    /// Stellar contract whose events are accepted by the listener.
+    ///
+    /// Read from `PREDIFI_CONTRACT_ID`. The listener is disabled when it is
+    /// absent outside production.
+    pub predifi_contract_id: Option<String>,
     /// Optional Sentry DSN for error reporting. `None` disables Sentry.
     pub sentry_dsn: Option<String>,
     /// Redis connection URL (default `redis://localhost:6379`).
@@ -209,6 +217,13 @@ pub struct Config {
     /// "From" address used in outbound notification emails.
     /// Read from `PREDIFI_SMTP_FROM`, defaults to `"noreply@predifi.app"`.
     pub smtp_from: String,
+
+    /// Push gateway endpoint for push notification delivery. `None` disables
+    /// push. Read from `PREDIFI_PUSH_GATEWAY_URL`.
+    pub push_gateway_url: Option<String>,
+    /// Optional bearer token sent to the push gateway.
+    /// Read from `PREDIFI_PUSH_GATEWAY_TOKEN`.
+    pub push_gateway_token: Option<String>,
 }
 
 impl Config {
@@ -293,6 +308,10 @@ impl Config {
         let treasury_fee_bps = get_u32(vars, "PREDIFI_TREASURY_FEE_BPS", DEFAULT_TREASURY_FEE_BPS)?;
         let referral_fee_bps = get_u32(vars, "PREDIFI_REFERRAL_FEE_BPS", DEFAULT_REFERRAL_FEE_BPS)?;
         let stellar_rpc_url = get_string(vars, "PREDIFI_STELLAR_RPC_URL", DEFAULT_STELLAR_RPC_URL);
+        let predifi_contract_id = vars
+            .get("PREDIFI_CONTRACT_ID")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
         let sentry_dsn = vars.get("PREDIFI_SENTRY_DSN").cloned();
         let redis_url = get_string(vars, "PREDIFI_REDIS_URL", DEFAULT_REDIS_URL);
         let redis_required = get_bool(vars, "PREDIFI_REDIS_REQUIRED", DEFAULT_REDIS_REQUIRED)?;
@@ -351,6 +370,16 @@ impl Config {
         let smtp_password = vars.get("PREDIFI_SMTP_PASSWORD").cloned().filter(|s| !s.is_empty());
         let smtp_from = get_string(vars, "PREDIFI_SMTP_FROM", "noreply@predifi.app");
 
+        // ── Push notifications ────────────────────────────────────────────────
+        let push_gateway_url = vars
+            .get("PREDIFI_PUSH_GATEWAY_URL")
+            .cloned()
+            .filter(|s| !s.trim().is_empty());
+        let push_gateway_token = vars
+            .get("PREDIFI_PUSH_GATEWAY_TOKEN")
+            .cloned()
+            .filter(|s| !s.is_empty());
+
         if db_min_connections > db_max_connections {
             return Err(ConfigError::InvalidValue {
                 key: "PREDIFI_DB_MIN_CONNECTIONS",
@@ -382,6 +411,7 @@ impl Config {
             treasury_fee_bps,
             referral_fee_bps,
             stellar_rpc_url,
+            predifi_contract_id,
             sentry_dsn,
             redis_url,
             redis_required,
@@ -401,6 +431,8 @@ impl Config {
             smtp_username,
             smtp_password,
             smtp_from,
+            push_gateway_url,
+            push_gateway_token,
             metrics_token,
             admin_api_key,
             trust_proxy_headers,
@@ -415,10 +447,10 @@ impl Config {
                 description: "PostgreSQL connection string used by the backend",
             });
         }
-        if config.is_production() && !vars.contains_key("PREDIFI_INDEXER_API_KEY") {
+        if config.is_production() && config.predifi_contract_id.is_none() {
             return Err(ConfigError::MissingRequired {
-                key: "PREDIFI_INDEXER_API_KEY",
-                description: "shared secret required on indexer ingest endpoints",
+                key: "PREDIFI_CONTRACT_ID",
+                description: "Stellar contract ID whose events the listener processes",
             });
         }
         Ok(config)
@@ -435,6 +467,14 @@ impl Config {
             return Err(ConfigError::InvalidValue {
                 key: "PREDIFI_APP_HOST",
                 reason: String::from("must not be empty"),
+            });
+        }
+        // #2241: port 0 would bind an OS-chosen ephemeral port, which no
+        // client or load balancer can be pointed at.
+        if self.port == 0 {
+            return Err(ConfigError::InvalidValue {
+                key: "PREDIFI_APP_PORT",
+                reason: String::from("must be a non-zero TCP port (1-65535)"),
             });
         }
 
@@ -462,6 +502,13 @@ impl Config {
         )?;
         validate_url_has_host(&self.stellar_rpc_url, "PREDIFI_STELLAR_RPC_URL")?;
 
+        if self.listener_start_ledger == Some(0) {
+            return Err(ConfigError::InvalidValue {
+                key: "PREDIFI_LISTENER_START_LEDGER",
+                reason: String::from("must be greater than zero"),
+            });
+        }
+
         // ── Database pool ────────────────────────────────────────────────────
         if self.db_max_connections == 0 {
             return Err(ConfigError::InvalidValue {
@@ -473,6 +520,17 @@ impl Config {
             return Err(ConfigError::InvalidValue {
                 key: "PREDIFI_DB_MIN_CONNECTIONS",
                 reason: String::from("must be greater than zero"),
+            });
+        }
+        // #2241: also enforced here (not only in `from_map`) so configs built
+        // directly and re-validated in `run_server` fail fast too.
+        if self.db_min_connections > self.db_max_connections {
+            return Err(ConfigError::InvalidValue {
+                key: "PREDIFI_DB_MIN_CONNECTIONS",
+                reason: format!(
+                    "must be <= PREDIFI_DB_MAX_CONNECTIONS ({}), got {}",
+                    self.db_max_connections, self.db_min_connections
+                ),
             });
         }
         if self.db_acquire_timeout_secs == 0 {
@@ -626,6 +684,27 @@ impl Config {
             });
         }
 
+        // ── Pool negative cache (#2241) ──────────────────────────────────────
+        // Negative entries must expire before positive ones (10s), otherwise a
+        // newly created pool stays "not found" longer than a stale hit lives.
+        if self.pool_negative_cache_ttl_secs >= POOL_CACHE_POSITIVE_TTL_SECS {
+            return Err(ConfigError::InvalidValue {
+                key: "PREDIFI_POOL_NEGATIVE_CACHE_TTL_SECS",
+                reason: format!(
+                    "must be < the positive pool cache TTL ({}s), got {}",
+                    POOL_CACHE_POSITIVE_TTL_SECS, self.pool_negative_cache_ttl_secs
+                ),
+            });
+        }
+
+        // ── Sentry DSN (#2241) ───────────────────────────────────────────────
+        // A malformed DSN would otherwise only surface as silently-dropped
+        // error reports after startup.
+        if let Some(dsn) = &self.sentry_dsn {
+            validate_url_scheme(dsn, "PREDIFI_SENTRY_DSN", &["https://", "http://"])?;
+            validate_url_has_host(dsn, "PREDIFI_SENTRY_DSN")?;
+        }
+
         // ── Indexer ──────────────────────────────────────────────────────────
         if self.indexer_max_batch_size == 0 {
             return Err(ConfigError::InvalidValue {
@@ -692,6 +771,19 @@ impl Config {
             });
         }
 
+        // ── Push gateway ─────────────────────────────────────────────────────
+        if let Some(url) = &self.push_gateway_url {
+            let is_https = url.starts_with("https://");
+            let is_local_http = !self.is_production() && url.starts_with("http://");
+            if !is_https && !is_local_http {
+                return Err(ConfigError::InvalidValue {
+                    key: "PREDIFI_PUSH_GATEWAY_URL",
+                    reason: String::from("must be an https:// URL (http:// only outside production)"),
+                });
+            }
+            validate_url_has_host(url, "PREDIFI_PUSH_GATEWAY_URL")?;
+        }
+
         Ok(())
     }
 
@@ -732,6 +824,7 @@ impl Config {
             treasury_fee_bps: DEFAULT_TREASURY_FEE_BPS,
             referral_fee_bps: DEFAULT_REFERRAL_FEE_BPS,
             stellar_rpc_url: String::from(DEFAULT_STELLAR_RPC_URL),
+            predifi_contract_id: None,
             sentry_dsn: None,
             redis_url: String::from(DEFAULT_REDIS_URL),
             redis_required: DEFAULT_REDIS_REQUIRED,
@@ -751,6 +844,8 @@ impl Config {
             smtp_username: None,
             smtp_password: None,
             smtp_from: String::from("noreply@predifi.app"),
+            push_gateway_url: None,
+            push_gateway_token: None,
             metrics_token: None,
             admin_api_key: None,
             trust_proxy_headers: false,
@@ -1033,6 +1128,23 @@ fn get_u64(
             .parse::<u64>()
             .map_err(|err| to_number_error(key, value, err)),
         None => Ok(default),
+    }
+}
+
+fn get_optional_u64(
+    vars: &HashMap<String, String>,
+    key: &'static str,
+) -> Result<Option<u64>, ConfigError> {
+    match vars
+        .get(key)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => value
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|err| to_number_error(key, value, err)),
+        None => Ok(None),
     }
 }
 
@@ -1636,6 +1748,16 @@ mod tests {
     }
 
     #[test]
+    fn config_reads_predifi_contract_id_from_env() {
+        let vars = HashMap::from([(
+            String::from("PREDIFI_CONTRACT_ID"),
+            String::from(" CABC123 "),
+        )]);
+        let config = Config::from_map(&vars).unwrap();
+        assert_eq!(config.predifi_contract_id.as_deref(), Some("CABC123"));
+    }
+
+    #[test]
     fn config_reads_redis_url_from_env() {
         let vars = HashMap::from([(
             String::from("PREDIFI_REDIS_URL"),
@@ -2068,6 +2190,21 @@ mod tests {
         Config::default_for_test()
             .validate()
             .expect("default test config must be valid");
+    }
+
+    #[test]
+    fn config_rejects_zero_listener_start_ledger() {
+        let vars = HashMap::from([(
+            String::from("PREDIFI_LISTENER_START_LEDGER"),
+            String::from("0"),
+        )]);
+        assert!(matches!(
+            Config::from_map(&vars),
+            Err(ConfigError::InvalidValue {
+                key: "PREDIFI_LISTENER_START_LEDGER",
+                ..
+            })
+        ));
     }
 
     // ── New validations ───────────────────────────────────────────────────────
@@ -2531,5 +2668,110 @@ mod tests {
             ),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn config_requires_predifi_contract_id_in_production() {
+        let vars = HashMap::from([
+            (String::from("PREDIFI_APP_ENV"), String::from("production")),
+            (
+                String::from("PREDIFI_DATABASE_URL"),
+                String::from("postgres://postgres@localhost/predifi"),
+            ),
+            (
+                String::from("PREDIFI_SECRET_KEY"),
+                String::from("a-very-strong-production-secret-key-at-least-32-bytes"),
+            ),
+            (
+                String::from("PREDIFI_WS_ALLOWED_ORIGINS"),
+                String::from("https://app.predifi.com"),
+            ),
+        ]);
+        let error = Config::from_map(&vars)
+            .expect_err("production without a PrediFi contract ID must fail");
+        assert!(matches!(
+            error,
+            ConfigError::MissingRequired {
+                key: "PREDIFI_CONTRACT_ID",
+                ..
+            }
+        ));
+    }
+
+    // ── Startup validation additions (#2241) ──────────────────────────────────
+
+    fn assert_invalid(config: Config, expected: &'static str) {
+        match config.validate() {
+            Err(ConfigError::InvalidValue { key, .. }) => assert_eq!(key, expected),
+            other => panic!("expected InvalidValue for {expected}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_zero_port() {
+        assert_invalid(Config { port: 0, ..Config::default_for_test() }, "PREDIFI_APP_PORT");
+    }
+
+    #[test]
+    fn validate_rejects_min_connections_above_max_on_built_config() {
+        let config = Config {
+            db_min_connections: 20,
+            db_max_connections: 10,
+            ..Config::default_for_test()
+        };
+        assert_invalid(config, "PREDIFI_DB_MIN_CONNECTIONS");
+    }
+
+    #[test]
+    fn validate_rejects_negative_cache_ttl_not_below_positive_ttl() {
+        let config = Config {
+            pool_negative_cache_ttl_secs: POOL_CACHE_POSITIVE_TTL_SECS,
+            ..Config::default_for_test()
+        };
+        assert_invalid(config, "PREDIFI_POOL_NEGATIVE_CACHE_TTL_SECS");
+
+        let ok = Config {
+            pool_negative_cache_ttl_secs: POOL_CACHE_POSITIVE_TTL_SECS - 1,
+            ..Config::default_for_test()
+        };
+        assert!(ok.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_malformed_sentry_dsn() {
+        for dsn in ["not-a-url", "ftp://key@sentry.io/1", "https:///42"] {
+            let config = Config {
+                sentry_dsn: Some(dsn.to_string()),
+                ..Config::default_for_test()
+            };
+            assert_invalid(config, "PREDIFI_SENTRY_DSN");
+        }
+    }
+
+    #[test]
+    fn validate_accepts_well_formed_sentry_dsn() {
+        let config = Config {
+            sentry_dsn: Some(String::from("https://publickey@o0.ingest.sentry.io/42")),
+            ..Config::default_for_test()
+        };
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_push_gateway_url_without_host() {
+        let config = Config {
+            push_gateway_url: Some(String::from("https:///push")),
+            ..Config::default_for_test()
+        };
+        assert_invalid(config, "PREDIFI_PUSH_GATEWAY_URL");
+    }
+
+    #[test]
+    fn config_rejects_zero_port_via_env() {
+        let vars = HashMap::from([(String::from("PREDIFI_APP_PORT"), String::from("0"))]);
+        assert!(matches!(
+            Config::from_map(&vars),
+            Err(ConfigError::InvalidValue { key: "PREDIFI_APP_PORT", .. })
+        ));
     }
 }

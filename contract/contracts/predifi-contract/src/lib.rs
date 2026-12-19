@@ -6,12 +6,14 @@
 extern crate std;
 
 mod admin;
-// #[cfg(test)]
-// mod benchmark_test;
+#[cfg(test)]
+mod benchmark_test;
 #[cfg(test)]
 mod boundary_edge_case_tests;
 #[cfg(test)]
 mod oracle_edge_case_tests;
+#[cfg(test)]
+mod issues_2018_2019_oracle_tests;
 mod constants;
 mod gas_opt;
 mod oracle;
@@ -36,8 +38,6 @@ mod storage_test;
 mod stress_test;
 #[cfg(test)]
 mod stress_test_high_volume;
-// #[cfg(test)]
-// mod stress_test_max_pools;
 #[cfg(test)]
 mod test_utils;
 #[cfg(test)]
@@ -51,15 +51,40 @@ mod withdraw_treasury_boundary_tests;
 #[cfg(test)]
 mod fee_tiers_test;
 #[cfg(test)]
+mod fee_tier_integration_tests;
+#[cfg(test)]
+mod price_feed_integration_tests;
+#[cfg(test)]
 mod edge_case_tests;
+#[cfg(test)]
+mod batch_claim_winnings_boundary_tests;
 mod treasury;
 mod creator_incentive;
+mod pool_template;
+mod age_verification;
+mod event_cancellation;
+mod workspace;
+mod sponsors;
+mod upgrade_auction;
+#[cfg(test)]
+mod issues_2295_2296_2297_tests;
+#[cfg(test)]
+mod issue_2299_tests;
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, symbol_short, token,
-    Address, BytesN, Env, IntoVal, String, Symbol, SymbolStr, TryFromVal, Vec,
+    Address, Env, IntoVal, String, Symbol, SymbolStr, TryFromVal, Vec,
 };
 
+pub use age_verification::AgeProofRecord;
+pub use event_cancellation::{
+    EventCancellationRecord, RefundCompletionStatus, RefundExecutionResult,
+};
+pub use sponsors::{SponsorBanner, SponsorReportEntry};
+pub use upgrade_auction::{UpgradeAuction, UpgradeAuctionStatus, UpgradeBid};
+pub use workspace::{
+    EditConflict, SyncOutcome, Workspace, WorkspaceChange, WorkspaceComment, WorkspaceTask,
+};
 pub use constants::*;
 pub use payouts::{
     calculate_claim_payout, calculate_dynamic_fee, calculate_odds_bps, calculate_protocol_fee,
@@ -144,6 +169,18 @@ pub use referral::{
 pub use treasury::{
     EmergencyWithdrawEvent,
     TreasuryWithdrawnEvent,
+};
+pub use pool_template::{
+    PoolCreatedFromTemplateEvent,
+    PoolTemplateData,
+    PoolTemplateDeletedEvent,
+    PoolTemplateSavedEvent,
+};
+pub use creator_incentive::{
+    CreatorIncentiveUpdateEvent,
+    CreatorIncentivePaidEvent,
+    CreatorStats,
+    PoolQualityMetrics,
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -371,6 +408,8 @@ pub enum PredifiError {
     /// Issue #1933: `claim_creator_incentive` has already been paid out for
     /// this pool — it can only be claimed once per pool.
     CreatorIncentiveAlreadyPaid = 211,
+    /// Issue #2295: the pool is age-restricted and the user holds no valid age proof.
+    AgeVerificationRequired = 221,
 }
 
 /// Internal storage keys for contract data.
@@ -544,6 +583,47 @@ pub enum DataKey {
     /// Reputation counter: cumulative incentive amount a creator has earned
     /// across all pools: `CreatorTotalIncentive(creator)` -> `i128`.
     CreatorTotalIncentive(Address),
+
+    // ── Issue #2202: Pool templates ──────────────────────────────────────────
+    /// Per-creator monotonic template ID counter:
+    /// `PoolTemplateCtr(creator)` -> `u32`
+    PoolTemplateCtr(Address),
+    /// Saved pool template: `PoolTemplate(creator, template_id)` -> `PoolTemplateData`
+    PoolTemplate(Address, u32),
+    /// Pool quality score cached at resolution time:
+    /// `PoolQualityScore(pool_id)` -> `u32`  (0-100)
+    PoolQualityScore(u64),
+
+    /// Keys added after this enum reached the 50-case Soroban spec limit
+    /// (Issues #2295, #2296, #2297). See [`ExtKey`].
+    Ext(ExtKey),
+}
+
+/// Storage keys for age verification, workspaces and sponsor banners.
+///
+/// `DataKey` and `PredifiError` are at Soroban's 50-case spec limit, so these
+/// live in a nested enum reached through `DataKey::Ext`.
+#[contracttype]
+#[derive(Clone)]
+pub enum ExtKey {
+    /// Ed25519 public key of the trusted age-proof verifier -> `BytesN<32>`
+    AgeVerifier,
+    /// `PoolMinAge(pool_id)` -> `u32`
+    PoolMinAge(u64),
+    /// `AgeProof(user, pool_id)` -> `AgeProofRecord`
+    AgeProof(Address, u64),
+    /// Workspace ID counter -> `u64`
+    WorkspaceCtr,
+    /// `Workspace(id)` -> `Workspace`
+    Workspace(u64),
+    /// `SponsorBanners(pool_id)` -> `Vec<SponsorBanner>`
+    SponsorBanners(u64),
+    /// `SponsorCurrent(pool_id)` -> `(banner_id, rotated_at)`
+    SponsorCurrent(u64),
+    /// `PoolParticipants(pool_id)` -> `Vec<Address>` (Issue #2299)
+    PoolParticipants(u64),
+    /// `CancelRefundState(pool_id)` -> `EventCancellationRecord` (Issue #2299)
+    CancelRefundState(u64),
 }
 
 // ── Events ───────────────────────────────────────────────────────────────────
@@ -1120,18 +1200,17 @@ impl PredifiContract {
 
     /// Referral cut in basis points (e.g. 5000 = 50% of referrer's fee share to referrer). Default 5000.
     ///
-    /// Prefers `Config.referral_bps` (set via `set_referral_rate`) when non-zero,
-    /// then falls back to the legacy `ReferralCutBps` storage key, then to 5000.
+    /// `Config.referral_bps` is authoritative whenever `Config` exists, including an
+    /// explicit 0 (set via `set_referral_rate(admin, 0)`), which disables referral payouts.
+    /// The legacy `ReferralCutBps` key is only consulted when `Config` has never been
+    /// set, then the default of 5000.
     fn read_referral_cut_bps(env: &Env) -> u32 {
-        // Prefer the value stored in Config (set via set_referral_rate).
-        let config_bps: Option<Config> = env.storage().instance().get(&DataKey::Config);
-        if let Some(cfg) = config_bps {
-            if cfg.referral_bps > 0 {
-                Self::extend_instance(env);
-                return cfg.referral_bps;
-            }
+        let config: Option<Config> = env.storage().instance().get(&DataKey::Config);
+        if let Some(cfg) = config {
+            Self::extend_instance(env);
+            return cfg.referral_bps;
         }
-        // Fall back to legacy standalone key.
+        // Config never set: fall back to the legacy standalone key.
         let bps = env
             .storage()
             .instance()
@@ -1231,7 +1310,10 @@ impl PredifiContract {
         Self::extend_persistent(env, &idx_key);
 
         // Write the incremented counter and extend its TTL.
-        env.storage().persistent().set(&ctr_key, &(count + 1));
+        env.storage().persistent().set(
+            &ctr_key,
+            &count.checked_add(1).expect("active pool counter overflow"),
+        );
         Self::extend_persistent(env, &ctr_key);
     }
 
@@ -1349,6 +1431,8 @@ mod pool_and_fee_boundary_tests;
 #[cfg(test)]
 mod claim_and_whitelist_boundary_tests;
 #[cfg(test)]
+mod claim_winnings_boundary_tests;
+#[cfg(test)]
 mod issues_1878_1879_1884_1885_boundary_tests;
 #[cfg(test)]
 mod lifecycle_integration_tests;
@@ -1360,6 +1444,18 @@ mod resolve_pool_boundary_tests;
 mod place_prediction_boundary_tests;
 #[cfg(test)]
 mod issues_1880_1886_1887_1888_boundary_tests;
+#[cfg(test)]
+mod pool_not_found_and_getters_tests;
+#[cfg(test)]
+mod issues_2017_2021_2022_tests;
+#[cfg(test)]
+mod set_fee_bps_boundary_tests;
+#[cfg(test)]
+mod add_token_whitelist_boundary_tests;
+#[cfg(test)]
+mod remove_token_whitelist_boundary_tests;
+#[cfg(test)]
+mod oracle_management_boundary_tests;
 #[cfg(test)]
 mod test;
 

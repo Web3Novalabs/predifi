@@ -946,6 +946,8 @@ impl PredifiContract {
     ) -> Result<(), PredifiError> {
         Self::require_not_paused(&env)?;
         user.require_auth();
+        // Issue #2295: age-restricted pools require a valid age proof.
+        Self::check_age_gate(&env, &user, pool_id)?;
         // Reject zero or negative stake amounts.
         if amount <= 0 {
             soroban_sdk::panic_with_error!(&env, PredifiError::InvalidAmount);
@@ -959,11 +961,9 @@ impl PredifiContract {
 
         // Validate referrer if provided: cannot be self or contract
         if let Some(ref r) = referrer {
-            assert!(r != &user, "referrer cannot be self");
-            assert!(
-                r != &env.current_contract_address(),
-                "referrer cannot be contract"
-            );
+            if r == &user || r == &env.current_contract_address() {
+                soroban_sdk::panic_with_error!(&env, PredifiError::Unauthorized);
+            }
         }
 
         if let Some(ref invite_key) = invite_key {
@@ -979,13 +979,14 @@ impl PredifiContract {
             .storage()
             .persistent()
             .get(&pool_key)
-            .expect("Pool not found");
+            .ok_or(PredifiError::PoolNotFound)?;
 
-        // assert!(pool.state == MarketState::Active, "Pool is not active");
         if !Self::is_pool_active(&pool) {
-            panic!("Pool is not active");
+            soroban_sdk::panic_with_error!(&env, PredifiError::InvalidPoolState);
         }
-        assert!(env.ledger().timestamp() < pool.end_time, "Pool has ended");
+        if env.ledger().timestamp() >= pool.end_time {
+            soroban_sdk::panic_with_error!(&env, PredifiError::InvalidTimestamp);
+        }
 
         // Validate: token must be on the allowed betting whitelist
         if !Self::is_token_whitelisted(&env, &pool.token) {
@@ -1044,7 +1045,10 @@ impl PredifiContract {
 
         // Enforce global pool cap (max total stake)
         if pool.max_total_stake > 0 {
-            let new_total = pool.total_stake.checked_add(amount).expect("overflow");
+            let new_total = pool
+                .total_stake
+                .checked_add(amount)
+                .ok_or(PredifiError::ArithmeticError)?;
             if new_total > pool.max_total_stake {
                 Self::exit_reentrancy_guard(&env);
                 soroban_sdk::panic_with_error!(&env, PredifiError::MaxTotalStakeExceeded);
@@ -1156,8 +1160,10 @@ impl PredifiContract {
                 Self::extend_persistent(&env, &vol_key);
             }
 
-            // Increment participants_count in the pool struct
+            // Increment participants_count in the pool struct and record the
+            // participant address for on-chain mass refunds (#2299).
             pool.participants_count = pool.participants_count.saturating_add(1);
+            Self::record_pool_participant(&env, pool_id, &user);
 
             let count_key = DataKey::UsrPrdCnt(user.clone());
             let count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
@@ -1166,7 +1172,10 @@ impl PredifiContract {
             env.storage().persistent().set(&index_key, &pool_id);
             Self::extend_persistent(&env, &index_key);
 
-            env.storage().persistent().set(&count_key, &(count + 1));
+            env.storage().persistent().set(
+                &count_key,
+                &count.checked_add(1).expect("user prediction counter overflow"),
+            );
             Self::extend_persistent(&env, &count_key);
         }
 
@@ -1281,8 +1290,15 @@ impl PredifiContract {
                 None => return Ok(0),
             };
 
-            env.storage().persistent().set(&claimed_key, &true);
-            Self::bump_ttl(env, &claimed_key);
+            // EFFECTS helper: the claimed flag is written only after every
+            // check that can return `Err` has passed. `batch_claim_winnings`
+            // swallows per-pool errors (`unwrap_or(0)`), so a flag written
+            // before a failing check would NOT be rolled back and would lock
+            // the user out of a pool they never actually claimed (#2183).
+            let mark_claimed = || {
+                env.storage().persistent().set(&claimed_key, &true);
+                Self::bump_ttl(env, &claimed_key);
+            };
 
             if pool.state == MarketState::Canceled {
                 // Validate token transfer before sending refund
@@ -1293,6 +1309,9 @@ impl PredifiContract {
                     user,
                     prediction.amount,
                 )?;
+
+                // EFFECTS before INTERACTIONS
+                mark_claimed();
 
                 let token_client = token::Client::new(env, &pool.token);
                 token_client.transfer(&env.current_contract_address(), user, &prediction.amount);
@@ -1334,12 +1353,14 @@ impl PredifiContract {
             }
 
             if prediction.outcome != pool.outcome {
+                mark_claimed();
                 return Ok(0);
             }
 
             let winning_stake = Self::get_outcome_stake(env.clone(), pool_id, pool.outcome);
 
             if winning_stake == 0 {
+                mark_claimed();
                 return Ok(0);
             }
 
@@ -1363,8 +1384,9 @@ impl PredifiContract {
 
             assert!(winnings <= pool.total_stake, "Winnings exceed total stake");
 
-            let token_client = token::Client::new(env, &pool.token);
-
+            // CHECKS (continued): compute and validate every outgoing transfer
+            // before any state is written or any token is moved.
+            let mut referral_payout: Option<(Address, i128)> = None;
             let referrer_key = DataKey::Referrer(user.clone(), pool_id);
             if let Some(referrer) = env.storage().persistent().get::<_, Address>(&referrer_key) {
                 Self::extend_persistent(env, &referrer_key);
@@ -1378,7 +1400,6 @@ impl PredifiContract {
                     )
                     .map_err(|_| PredifiError::InvalidAmount)?;
                     if referral_amount > 0 {
-                        // Validate referral token transfer before execution
                         Self::validate_token_transfer(
                             env,
                             &pool.token,
@@ -1386,25 +1407,12 @@ impl PredifiContract {
                             &referrer,
                             referral_amount,
                         )?;
-
-                        token_client.transfer(
-                            &env.current_contract_address(),
-                            &referrer,
-                            &referral_amount,
-                        );
-                        ReferralPaidEvent {
-                            pool_id,
-                            referrer: referrer.clone(),
-                            referred_user: user.clone(),
-                            amount: referral_amount,
-                        }
-                        .publish(env);
+                        referral_payout = Some((referrer, referral_amount));
                     }
                 }
             }
 
             if winnings > 0 {
-                // Validate main winnings transfer before execution
                 Self::validate_token_transfer(
                     env,
                     &pool.token,
@@ -1412,7 +1420,26 @@ impl PredifiContract {
                     user,
                     winnings,
                 )?;
+            }
 
+            // EFFECTS: all fallible checks passed — record the claim.
+            mark_claimed();
+
+            // INTERACTIONS: external token calls happen last.
+            let token_client = token::Client::new(env, &pool.token);
+
+            if let Some((referrer, referral_amount)) = referral_payout {
+                token_client.transfer(&env.current_contract_address(), &referrer, &referral_amount);
+                ReferralPaidEvent {
+                    pool_id,
+                    referrer,
+                    referred_user: user.clone(),
+                    amount: referral_amount,
+                }
+                .publish(env);
+            }
+
+            if winnings > 0 {
                 token_client.transfer(&env.current_contract_address(), user, &winnings);
             }
 
@@ -1690,16 +1717,26 @@ impl PredifiContract {
     /// | `PoolNotResolved` | Pool is not resolved/canceled | Wait for resolution |
     /// | `AlreadyClaimed` | User already claimed winnings | Check claim status before retrying |
     /// | `InvalidTimestamp` | Claim window expired | Check claim deadline |
-    #[allow(clippy::needless_borrows_for_generic_args)]
-    /// Claim winnings from a resolved pool where the user predicted the correct outcome.
     ///
-    /// # Errors
-    /// - `ContractPaused` if the contract is paused.
+    /// ## Error Summary (as implemented in `claim_winnings_internal`)
+    ///
+    /// - `ContractPaused` if the contract is paused (checked before auth).
     /// - `PoolNotFound` if the pool ID does not exist.
-    /// - `InvalidPoolState` if the pool is not `Resolved`.
-    /// - `AlreadyClaimed` if the user has already claimed for this pool.
-    /// - `TimeConstraintError` if the pool's claim window has expired.
-    /// - `InsufficientBalance` if the user has no prediction on this pool or predicted the wrong outcome.
+    /// - `PoolNotResolved` if the pool is still `Active`, or has not been
+    ///   resolved yet.
+    /// - `AlreadyClaimed` if `DataKey::Claimed(user, pool_id)` is already set.
+    ///   A `SuspiciousDoubleClaimEvent` (`double_claim_attempt`) is published
+    ///   first so monitors can flag repeated attempts.
+    /// - `InvalidTimestamp` if `resolution_timestamp + claim_window_seconds`
+    ///   has passed (or overflows). The whole invocation reverts, so the
+    ///   claimed sentinel written earlier is rolled back.
+    /// - `InvalidAmount` if a payout calculation overflows.
+    ///
+    /// A user with no prediction, a losing prediction, or a pool with zero
+    /// winning stake gets `Ok(0)`, not an error, and no transfer occurs.
+    /// Calling this on a `Canceled` pool refunds the full stake and emits
+    /// `WinningsClaimedEvent` + `RewardClaimedEvent { claim_type: "winnings" }`.
+    #[allow(clippy::needless_borrows_for_generic_args)]
     pub fn claim_winnings(env: Env, user: Address, pool_id: u64) -> Result<i128, PredifiError> {
         Self::require_not_paused(&env)?;
         user.require_auth();
@@ -1949,15 +1986,25 @@ impl PredifiContract {
     /// | INV-5 | Atomic transfers | All validations before any transfers |
     /// | INV-6 | Re-entrancy protection | Guard entered before all checks |
     /// | INV-7 | Positive amounts | `prediction.amount > 0` validated |
-    #[allow(clippy::needless_borrows_for_generic_args)]
-    /// Claim a refund from a cancelled pool.
     ///
-    /// # Errors
-    /// - `ContractPaused` if the contract is paused.
-    /// - `PoolNotFound` if the pool ID does not exist.
-    /// - `InvalidPoolState` if the pool is not `Canceled`.
-    /// - `AlreadyClaimed` if the user has already claimed their refund for this pool.
-    /// - `InsufficientBalance` if the user has no prediction on this pool.
+    /// ## Error Summary (as implemented)
+    ///
+    /// - `ContractPaused` if the contract is paused (checked before auth).
+    /// - `InvalidPoolState` if the pool ID does not exist, **or** the pool is
+    ///   not `Canceled`. (Unlike `claim_winnings`, a missing pool is not
+    ///   reported as `PoolNotFound`.)
+    /// - `AlreadyClaimed` if `DataKey::Claimed(user, pool_id)` is already set.
+    ///   This sentinel is shared with `claim_winnings`, so a stake can be paid
+    ///   out only once through either entry point.
+    /// - `InsufficientBalance` if the user has no prediction on this pool or
+    ///   the recorded stake is not positive.
+    ///
+    /// On success the full stake is transferred with
+    /// `token::Client::transfer(contract -> user)` after
+    /// `validate_token_transfer`, and `RefundClaimedEvent` (`refund_claimed`)
+    /// plus `RewardClaimedEvent { claim_type: "refund" }` are emitted. The
+    /// call runs inside the re-entrancy guard, and no claim window applies.
+    #[allow(clippy::needless_borrows_for_generic_args)]
     pub fn claim_refund(env: Env, user: Address, pool_id: u64) -> Result<i128, PredifiError> {
         Self::require_not_paused(&env)?;
         user.require_auth();

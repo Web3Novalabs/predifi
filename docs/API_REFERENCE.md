@@ -32,6 +32,8 @@
 
 The PrediFi backend API is an asynchronous Rust service built on Axum and Tokio. It provides indexed reads, real-time WebSocket feeds, and cached calculations for the PrediFi prediction market protocol running on Stellar/Soroban.
 
+Paginated list endpoints accept offsets from 0 through 10,000. Larger offsets return HTTP 400 with error code `INVALID_INPUT`. The `/pools` endpoint caches only its first five pages.
+
 ### Generating and Checking the OpenAPI Spec
 
 The OpenAPI definition is maintained in code via `backend/src/openapi.rs` using `utoipa`. The compiled CLI tool `predifi-openapi` enables automated export, validation, and continuous integration verification without needing to spin up database dependencies:
@@ -71,6 +73,7 @@ Authorization: Bearer <jwt_access_token>
 {
   "sub": "GBZXN7PIRZGNMHGA728JAGEL2OC4AHFAXE2XZ2VY5UZWFEXU272K5635",
   "type": "access",
+  "jti": "a3f1e9c2-7b40-4d8e-93a1-2c5f8de70b14",
   "exp": 1774000000,
   "iat": 1773996400,
   "key_version": 0
@@ -81,6 +84,7 @@ Authorization: Bearer <jwt_access_token>
 |-------|------|-------------|
 | `sub` | string | Stellar public address (G... format) of the authenticated user. |
 | `type` | string | Token type: `"access"` for request authorization, `"refresh"` for token rotation. |
+| `jti` | string | Unique token ID (UUID v4). Used for server-side revocation; each token can be invalidated individually without rotating the signing secret. |
 | `exp` | integer | Expiration UNIX timestamp in seconds. |
 | `iat` | integer | Issued-at UNIX timestamp in seconds. |
 | `key_version` | integer | Active key version for rapid server-side key rotation. |
@@ -490,9 +494,10 @@ Retrieve a paginated list of prediction market pools filtered by category, statu
 |-----------|------|----------|---------|-------------|
 | `sort_by` | string | No | `new` | Ordering: `new`, `popular` (total stake), `ending_soon`. |
 | `category` | string | No | - | Category filter e.g. `Crypto`, `Sports`, `Politics`, `Economics`. |
+| `tags` | string | No | - | Comma-separated tag filter. Pools matching any of the supplied tags are included. |
 | `status` | string | No | `active` | Filter by state: `active`, `closed`, `settled`. |
 | `limit` | integer | No | 20 | Page size (1 to 100). |
-| `offset` | integer | No | 0 | Number of rows to skip. |
+| `offset` | integer | No | 0 | Number of rows to skip (0 to 10,000). Values above 10,000 return `400 INVALID_INPUT`. |
 
 ##### Response (200 OK)
 ```json
@@ -639,9 +644,10 @@ Query platform leaderboards ranked by total betting volume or aggregate winnings
 ##### Query Parameters
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `rank_by` | string | No | `volume` | Ranking mode: `volume` or `winnings`. |
+| `rank_by` | string | No | `volume` | Ranking mode: `volume`, `winnings`, `win_rate`, or `streak`. |
+| `period` | string | No | `all` | Time window: `week`, `month`, or `all`. Ignored when `rank_by=winnings`. |
 | `limit` | integer | No | 20 | Page size (1 to 100). |
-| `offset` | integer | No | 0 | Page offset. |
+| `offset` | integer | No | 0 | Page offset (0 to 10,000). Values above 10,000 return `400 INVALID_INPUT`. |
 
 ##### Response (200 OK - Ranked by Volume)
 ```json
@@ -666,6 +672,8 @@ Query platform leaderboards ranked by total betting volume or aggregate winnings
 
 #### `GET /api/v1/users/{address}/history`
 Fetch raw chronological prediction history for a specific Stellar address.
+
+The `offset` query parameter is limited to 0–10,000; larger values return `400 INVALID_INPUT`.
 
 - **Tag**: `predictions`
 - **Rate Limit**: User tier (30 req / 60s)
@@ -695,6 +703,8 @@ Fetch raw chronological prediction history for a specific Stellar address.
 
 #### `GET /api/v1/users/{address}/predictions`
 Fetch enhanced predictions augmented with current pool state and user win status.
+
+The `offset` query parameter is limited to 0–10,000; larger values return `400 INVALID_INPUT`.
 
 - **Tag**: `predictions`
 - **Rate Limit**: User tier (30 req / 60s)
@@ -845,6 +855,23 @@ These endpoints ingest events emitted by the Soroban contract. Access is restric
 
 ### Tags, Notifications & Templates
 
+#### `GET /api/v1/users/{address}/email`
+
+Returns the email opt-in state for a wallet. The public response never contains the full registered address: the local part is masked (e.g. `u***@example.com`). `has_email` indicates whether an email is registered. The full address is only intended for a future authenticated owner-only endpoint.
+
+##### Response (200 OK)
+```json
+{
+  "status": "success",
+  "data": {
+    "address": "GBZXN7PIRZGNMHGA728JAGEL2OC4AHFAXE2XZ2VY5UZWFEXU272K5635",
+    "email": "u***@example.com",
+    "email_enabled": true,
+    "has_email": true
+  }
+}
+```
+
 - `GET /api/v1/tags`: List active searchable pool tags.
 - `PATCH /api/v1/pools/{id}/tags`: Admin-only for now — requires the `x-admin-api-key` header; the `creator` in the body is no longer trusted as proof of identity.
 - `POST /api/v1/pools/{id}/pay-creator-incentive`: Internal only — requires `x-indexer-key` (or the admin key); Write rate-limit tier.
@@ -853,6 +880,8 @@ These endpoints ingest events emitted by the Soroban contract. Access is restric
 - `GET /api/v1/notifications/{address}`: List pending user activity notifications.
 - `POST /api/v1/notifications/{address}/read`: Mark notifications as acknowledged.
 - `GET /api/v1/pool-templates` / `POST /api/v1/pool-templates`: Manage recurring prediction templates.
+
+For `GET /api/v1/notifications/{address}`, `offset` is limited to 0–10,000; larger values return `400 INVALID_INPUT`.
 
 ---
 
@@ -963,4 +992,4 @@ openapi-python-client generate --url https://api.predifi.com/api-docs/openapi.js
 ---
 
 **Document Maintained By**: Web3Novalabs Core Engineering  
-**Source Code References**: [openapi.rs](file:///Users/victor/Desktop/Pvsaint/predifi/backend/src/openapi.rs), [ws.rs](file:///Users/victor/Desktop/Pvsaint/predifi/backend/src/ws.rs), [rate_limit.rs](file:///Users/victor/Desktop/Pvsaint/predifi/backend/src/rate_limit.rs), [server.rs](file:///Users/victor/Desktop/Pvsaint/predifi/backend/src/server.rs)
+**Source Code References**: [openapi.rs](../backend/src/openapi.rs), [ws.rs](../backend/src/ws.rs), [rate_limit.rs](../backend/src/rate_limit.rs), [server.rs](../backend/src/server.rs)

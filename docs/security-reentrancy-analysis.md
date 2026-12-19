@@ -277,6 +277,28 @@ functions correctly implement the Checks-Effects-Interactions pattern, and the
 reentrancy guard provides redundant protection across all token-transfer code
 paths.
 
+### 6.1 Re-audit (issue #2183) — R-06: claimed flag written before fallible checks
+
+| ID | Severity | Function | Finding | Status |
+|----|----------|----------|---------|--------|
+| R-06 | **Medium** | `claim_winnings_internal` via `batch_claim_winnings` | `DataKey::Claimed(user, pool_id)` was set *before* the `is_pool_resolved`, claim-window, payout-math and `validate_token_transfer` checks. On the single-claim path an `Err` aborts the invocation and Soroban rolls the write back, but `batch_claim_winnings` swallows each sub-claim error with `unwrap_or(0)` and returns `Ok`, so the write **is committed**. A user who batch-claims a pool that is e.g. `Disputed` (not `Active`, not `Canceled`, not yet resolved) gets `0` and is then permanently blocked with `AlreadyClaimed` once the pool resolves. | ✅ Fixed |
+
+**Fix:** `claim_winnings_internal` now follows strict Checks-Effects-Interactions:
+
+1. **Checks** — pool exists/not active, not already claimed, prediction exists,
+   resolved, claim window open, payout + referral amounts computed, every
+   outgoing transfer validated.
+2. **Effects** — `mark_claimed()` writes the `Claimed` flag (also for losing
+   predictions and zero winning stake, as before).
+3. **Interactions** — referral transfer, winnings transfer, events.
+
+The canceled-pool branch also validates the refund transfer before writing the
+flag. `claim_refund` already validated before writing and needed no change.
+The reentrancy guard (`DataKey::RentGuard`) and the per-pool guard enter/exit
+in batch claims are unchanged. Section 3.3's statement that partial-batch
+semantics are safe now holds, because no sub-claim leaves state behind when it
+fails.
+
 ---
 
 ## 7. Recommendations

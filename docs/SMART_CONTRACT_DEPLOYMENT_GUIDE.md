@@ -15,8 +15,9 @@
 4. [Wallet Setup & Key Management](#wallet-setup--key-management)
 5. [Contract Compilation & WASM Optimization](#contract-compilation--wasm-optimization)
 6. [Step-by-Step Deployment Commands](#step-by-step-deployment-commands)
-   - [Automated Deployment (`corrected_deploy.sh`)](#automated-deployment-corrected_deploysh)
+   - [Automated Deployment (`scripts/deploy.sh`)](#automated-deployment-scriptsdeploysh)
    - [Manual Step-by-Step CLI Deployment](#manual-step-by-step-cli-deployment)
+   - [Mainnet Initialization Recommendations](#mainnet-initialization-recommendations)
 7. [Contract Initialization Parameters](#contract-initialization-parameters)
 8. [Token Whitelisting](#token-whitelisting)
 9. [Oracle Registration & Price Feeds](#oracle-registration--price-feeds)
@@ -195,16 +196,16 @@ Ensure file sizes remain under the 400 KB limit for Soroban deployments.
 
 ## Step-by-Step Deployment Commands
 
-### Automated Deployment (`corrected_deploy.sh`)
+### Automated Deployment (`scripts/deploy.sh`)
 
 The repository includes a turnkey script that compiles, optimizes, deploys, and initializes both contracts with all 6 required parameters:
 
 ```bash
 cd contract
-chmod +x corrected_deploy.sh
+chmod +x scripts/deploy.sh
 
 # Deploy to Testnet using account 'deployer'
-./corrected_deploy.sh testnet deployer
+./scripts/deploy.sh testnet deployer
 
 # Deploy to Mainnet with customized parameters
 TREASURY_ADDRESS="GB..." \
@@ -212,16 +213,18 @@ FEE_BPS=100 \
 RESOLUTION_DELAY=3600 \
 MIN_POOL_DURATION=3600 \
 MAX_PREDICTIONS_PER_USER=10 \
-./corrected_deploy.sh mainnet deployer-mainnet
+./scripts/deploy.sh mainnet deployer-mainnet
 ```
 
-The script outputs a JSON summary file named `deployed_contracts_<network>_corrected.json`.
+The script outputs a JSON summary file named `deployed_contracts_<network>.json`.
 
 ---
 
 ### Manual Step-by-Step CLI Deployment
 
 If you prefer executing each step manually via the CLI:
+
+> **Switching between networks**: All commands below use `--network testnet` and the `deployer` identity. For mainnet replace `testnet` with `mainnet`, `deployer` with `deployer-mainnet`, and use mainnet-specific addresses (SAC contracts, treasury, oracle). See the [Mainnet Initialization Recommendations](#mainnet-initialization-recommendations) table for suggested parameter values.
 
 #### Step 1: Deploy Access Control Contract
 ```bash
@@ -247,6 +250,20 @@ stellar contract invoke \
   --admin "$ADMIN_ADDR"
 ```
 
+> **Admin signature required.** `init` calls `admin.require_auth()`, so the
+> invocation must be authorised by the `--admin` address. In the example above
+> the `--source` identity (`deployer`) is also the admin, so the CLI signs the
+> auth entry automatically. If the admin is a different account (e.g. a
+> multisig or hardware wallet), that account must sign the transaction's auth
+> entry, otherwise `init` fails with an auth error and nothing is stored.
+>
+> **Initialization timing.** Until `init` succeeds the contract has no admin.
+> Prefer deploying and initializing **atomically in the same transaction**
+> (e.g. via a deployer/factory contract that deploys and then calls `init`).
+> If that is not possible, invoke `init` **immediately after deployment**, then
+> confirm with `get_admin` before passing the contract address to
+> `predifi-contract`'s `init`.
+
 #### Step 3: Deploy PrediFi Contract
 ```bash
 PREDIFI_ID=$(stellar contract deploy \
@@ -271,6 +288,38 @@ stellar contract invoke \
   --fee_bps 100 \
   --resolution_delay 3600 \
   --min_pool_duration 3600 \
+  --max_predictions_per_user 10
+```
+
+#### Mainnet Initialization Recommendations
+
+The table below lists recommended `predifi-contract` initialization values for a production mainnet deployment. All other commands follow the same structure with `--network mainnet` and the `deployer-mainnet` identity.
+
+| Parameter | Testnet (dev) | Mainnet (recommended) | Notes |
+|---|---|---|---|
+| `treasury` | Deployer address (dev convenience) | Dedicated multisig or cold wallet | Never use a hot-wallet address on mainnet. |
+| `fee_bps` | 100 (1%) | 100–250 (1–2.5%) | Higher fees increase protocol revenue; adjust after community governance. |
+| `resolution_delay` | 3600 (1 hour) | 86400 (24 hours) | A longer cooldown gives participants time to dispute incorrect results. |
+| `min_pool_duration` | 3600 (1 hour) | 86400 (24 hours) | Prevents trivially short pools that could be gamed. |
+| `max_predictions_per_user` | 10 | 10–50 | Higher limit reduces friction for active traders; set to `0` for unlimited. |
+
+Mainnet example:
+```bash
+# Set variables for mainnet
+ADMIN_ADDR=$(stellar keys address deployer-mainnet)
+TREASURY_ADDR="GB..."   # Replace with your treasury multisig address
+
+stellar contract invoke \
+  --id "$PREDIFI_ID" \
+  --source deployer-mainnet \
+  --network mainnet \
+  -- \
+  init \
+  --access_control "$ACCESS_CONTROL_ID" \
+  --treasury "$TREASURY_ADDR" \
+  --fee_bps 100 \
+  --resolution_delay 86400 \
+  --min_pool_duration 86400 \
   --max_predictions_per_user 10
 ```
 
@@ -589,4 +638,4 @@ stellar contract invoke \
 ---
 
 **Document Maintained By**: Web3Novalabs Core Engineering  
-**Source Code References**: [corrected_deploy.sh](file:///Users/victor/Desktop/Pvsaint/predifi/contract/corrected_deploy.sh), [admin.rs](file:///Users/victor/Desktop/Pvsaint/predifi/contract/contracts/predifi-contract/src/admin.rs), [access-control](file:///Users/victor/Desktop/Pvsaint/predifi/contract/contracts/access-control/src/lib.rs)
+**Source Code References**: [scripts/deploy.sh](../contract/scripts/deploy.sh), [admin.rs](../contract/contracts/predifi-contract/src/admin.rs), [access-control](../contract/contracts/access-control/src/lib.rs)

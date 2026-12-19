@@ -3,6 +3,7 @@
 import { useEffect } from "react";
 import Link from "next/link";
 import { ArrowLeft, RefreshCw, AlertTriangle } from "lucide-react";
+import { reportFrontendError } from "@/lib/telemetry";
 
 export default function Error({
   error,
@@ -12,8 +13,12 @@ export default function Error({
   reset: () => void;
 }) {
   useEffect(() => {
-    // Log the error to an error reporting service
+    // Log the error to backend telemetry and console for local debugging.
     console.error("Application error:", error);
+    void reportFrontendError(error, {
+      context: "app.error",
+      digest: error.digest,
+    });
   }, [error]);
 
   const isNetworkError =

@@ -41,7 +41,7 @@
 //! winnings — it reduces the amount the treasury would otherwise sweep via
 //! `withdraw_treasury` for that pool's fee.
 
-use soroban_sdk::{contractimpl, contracttype, token, Address, Env};
+use soroban_sdk::{contractevent, contractimpl, contracttype, token, Address, Env};
 
 use crate::{
     calculate_protocol_fee, DataKey, MarketState, Pool, PredifiContract, PredifiContractArgs,
@@ -55,33 +55,45 @@ pub struct CreatorStats {
     pub total_incentive_earned: i128,
 }
 
+/// On-chain pool quality metrics computed at resolution time.
+///
+/// These metrics give observers and protocols a simple way to gauge the
+/// health and popularity of a pool without expensive off-chain indexing.
+/// The `quality_score` (0-100) is derived from participation and
+/// stake relative to the pool's configured thresholds.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CreatorIncentiveConfigUpdatedEvent {
+pub struct PoolQualityMetrics {
+    pub pool_id: u64,
+    /// Number of unique participants at the time of query.
+    pub participants_count: u32,
+    /// Total tokens staked in the pool.
+    pub total_stake: i128,
+    /// Composite quality score 0-100.
+    ///   50 pts: participants_count >= creator_min_participants
+    ///   50 pts: total_stake >= min_total_stake
+    pub quality_score: u32,
+    /// Whether the creator has already claimed the incentive.
+    pub incentive_claimed: bool,
+}
+
+#[contractevent(topics = ["creator_incentive_config_updated"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreatorIncentiveUpdateEvent {
     pub admin: Address,
     pub incentive_bps: u32,
     pub min_participants: u32,
 }
 
-impl CreatorIncentiveConfigUpdatedEvent {
-    pub fn publish(&self, env: &Env) {
-        env.events().publish((soroban_sdk::Symbol::new(env, "creator_incentive_config_updated"),), self.clone());
-    }
-}
-
-#[contracttype]
+#[contractevent(topics = ["creator_incentive_paid"])]
+#[contracttype(export = false)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreatorIncentivePaidEvent {
     pub pool_id: u64,
     pub creator: Address,
     pub amount: i128,
     pub participants_count: u32,
-}
-
-impl CreatorIncentivePaidEvent {
-    pub fn publish(&self, env: &Env) {
-        env.events().publish((soroban_sdk::Symbol::new(env, "creator_incentive_paid"),), self.clone());
-    }
 }
 
 #[contractimpl]
@@ -109,7 +121,7 @@ impl PredifiContract {
         Self::extend_instance(&env);
 
         let min_participants = Self::get_creator_min_participants(env.clone());
-        CreatorIncentiveConfigUpdatedEvent {
+        CreatorIncentiveUpdateEvent {
             admin,
             incentive_bps,
             min_participants,
@@ -149,7 +161,7 @@ impl PredifiContract {
         Self::extend_instance(&env);
 
         let incentive_bps = Self::get_creator_incentive_bps(env.clone());
-        CreatorIncentiveConfigUpdatedEvent {
+        CreatorIncentiveUpdateEvent {
             admin,
             incentive_bps,
             min_participants,
@@ -327,5 +339,52 @@ impl PredifiContract {
             pools_rewarded,
             total_incentive_earned,
         }
+    }
+
+    /// Compute and return quality metrics for a pool.
+    ///
+    /// The `quality_score` is a 0-100 composite:
+    /// - **50 pts** if `pool.participants_count >= get_creator_min_participants()`
+    /// - **50 pts** if `pool.total_stake >= pool.min_total_stake`
+    ///
+    /// This gives pool browsers a quick signal about pool health without
+    /// requiring off-chain indexing of raw stake amounts.
+    ///
+    /// # Errors
+    /// * `PoolNotFound` — no pool exists for `pool_id`.
+    pub fn get_pool_quality_metrics(
+        env: Env,
+        pool_id: u64,
+    ) -> Result<PoolQualityMetrics, PredifiError> {
+        let pool_key = DataKey::Pool(pool_id);
+        let pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&pool_key)
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &pool_key);
+
+        let min_participants = Self::get_creator_min_participants(env.clone());
+
+        let mut quality_score: u32 = 0;
+        if pool.participants_count >= min_participants && min_participants > 0 {
+            quality_score += 50;
+        }
+        if pool.total_stake >= pool.min_total_stake {
+            quality_score += 50;
+        }
+
+        let incentive_claimed = env
+            .storage()
+            .persistent()
+            .has(&DataKey::CreatorIncentivePaid(pool_id));
+
+        Ok(PoolQualityMetrics {
+            pool_id,
+            participants_count: pool.participants_count,
+            total_stake: pool.total_stake,
+            quality_score,
+            incentive_claimed,
+        })
     }
 }

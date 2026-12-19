@@ -72,6 +72,37 @@ The following are out of scope:
 - Issues already publicly known or previously reported
 - Theoretical vulnerabilities with no demonstrated impact
 
+## Front-Running and MEV Considerations for Predictions
+
+This section documents the threat model for `place_prediction` and related prediction flows, as requested in issue #2187.
+
+### How `place_prediction` works
+
+`place_prediction` records a user's position (outcome + stake) against a prediction pool. Payouts are determined by the pool's resolved outcome and the relative stake distribution at resolution time — not by the order in which predictions were submitted. The contract does not read an external price feed at prediction time; resolution is a separate, privileged step.
+
+### Concrete front-running vectors and exploitability
+
+| Vector | Description | Exploitability on Soroban |
+| --- | --- | --- |
+| Copy/oppose pending positions | Observing a pending `place_prediction` and submitting a counter-position before it lands. | **Low.** Stellar has no public mempool in the Ethereum sense; pending transactions are not broadcast to a global pool that arbitrary parties can inspect and reorder. |
+| Pool-state manipulation | Inflating one side of the pool to skew payout ratios before others predict. | **Low–Medium.** Any manipulation is visible on-ledger and costs the attacker real stake; payouts are proportional, so skewing the pool also dilutes the attacker's own return. |
+| Oracle / price-feed timing | Racing a resolution transaction against a price move. | **Out of scope of `place_prediction`.** Resolution is a separate privileged call; see the resolution flow for its own controls. |
+| Transaction-ordering (leader) advantage | A validator/leader choosing ordering within a ledger. | **Low.** Soroban applies transactions in a deterministic order within a ledger close; there is no public auction for ordering, and fee-bump/sequence semantics do not expose a general reordering market. |
+
+### Commit-reveal feasibility on Soroban
+
+A commit-reveal scheme (store `hash(position || nonce)`, reveal within a window) is technically feasible: commitments can be stored as contract data entries keyed by `(user, prediction_id)`, with a reveal window enforced by ledger timestamp. However, it introduces meaningful costs:
+
+- **Storage/gas:** two writes per prediction (commit + reveal) and persistent storage for pending commitments.
+- **Liveness:** users who commit but never reveal lose their stake or must be refunded, requiring abort handling.
+- **UX:** a two-transaction flow is a significant regression for a prediction market where positions are not secret in the first place.
+
+Given the low exploitability of the vectors above on Stellar/Soroban, commit-reveal is **not currently recommended** as a default. It remains an option if a future feature introduces hidden-information positions.
+
+### MEV implications on Stellar/Soroban
+
+Unlike Ethereum, Stellar does not expose a public mempool where pending transactions can be observed and reordered. Transactions are submitted to validators and included in a ledger close in a deterministic order; fee-bump transactions and sequence numbers affect inclusion and replacement of a user's own transactions, not arbitrary reordering of others'. As a result, the classic MEV front-running profile is substantially reduced. Residual risk is limited to on-ledger pool-state manipulation, which is bounded by the attacker's own capital at stake.
+
 ## Legal
 
 We will not take legal action against researchers who act in good faith, make a reasonable effort to avoid privacy violations and service disruption, and follow this policy. We consider responsible security research a valuable contribution to the project.

@@ -2,18 +2,20 @@
 
 import * as React from "react";
 import { cn } from "@/lib/utils";
+import Link from "next/link";
 import {
   Copy,
   Check,
   ExternalLink,
   LogOut,
+  User,
   Wallet,
 } from "lucide-react";
 
 export interface WalletDropdownProps {
-  /** Connected wallet address. If null, copy/explorer actions are disabled. */
+ 
   address: string | null;
-  /** Base URL used to build the explorer link. Defaults to Etherscan-style URL. */
+  
   explorerBaseUrl?: string;
   /** Called when user clicks Disconnect Wallet. */
   onDisconnect: () => void;
@@ -236,6 +238,23 @@ export function WalletDropdown({
 
         <div className="px-2 pb-2">
           <div className="grid gap-1">
+            <Link
+              role="menuitem"
+              href="/user/my-profile"
+              onClick={close}
+              className={cn(
+                "group flex items-center justify-between rounded-lg px-3 py-2",
+                "transition-colors duration-150",
+                "hover:bg-accent/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
+                "bg-transparent"
+              )}
+            >
+              <span className="flex items-center gap-2">
+                <User className="h-4 w-4 text-muted-foreground transition-all duration-200 group-hover:text-foreground" />
+                <span className="text-sm font-medium">My Profile</span>
+              </span>
+            </Link>
+
             <button
               type="button"
               role="menuitem"

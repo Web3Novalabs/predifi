@@ -320,3 +320,8 @@ cargo test --workspace
 ## 📄 License
 
 (MIT)[LICENSE]
+
+## Handsoff notes
+
+<!-- handsoff-issue-2237 -->
+- #2237: Refactor: Split lib.rs into domain modules

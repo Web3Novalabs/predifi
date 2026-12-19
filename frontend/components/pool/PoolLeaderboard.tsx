@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { cn } from "@/lib/utils";
 import {
   fetchPoolLeaderboard,
@@ -105,9 +106,12 @@ export function PoolLeaderboard({ poolId }: PoolLeaderboardProps) {
                 <span className="w-5 shrink-0 text-xs font-semibold text-zinc-400 tabular-nums">
                   #{entry.rank}
                 </span>
-                <span className="truncate text-sm font-medium text-white">
+                <Link
+                  href={`/user/profile/${encodeURIComponent(entry.user_address)}`}
+                  className="truncate text-sm font-medium text-white hover:text-[#37B7C3] transition-colors"
+                >
                   {shortAddress(entry.user_address)}
-                </span>
+                </Link>
               </div>
               <div className="flex shrink-0 items-center gap-3 text-sm tabular-nums">
                 <span className="text-white font-semibold">
