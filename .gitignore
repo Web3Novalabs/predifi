@@ -21,3 +21,6 @@ CHANGES_SUMMARY.md
 
 # Backend build logs
 backend/*.txt
+
+# Local issue-changes summary — not part of the repository history
+ISSUE_CHANGES_2325_2326_2327_2328.md
