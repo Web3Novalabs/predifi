@@ -1,49 +1,35 @@
 use std::{collections::HashMap, env, fmt, num::ParseIntError};
 
+mod database;
+mod jwt;
+mod rate_limiting;
+mod redis;
+mod telemetry;
+mod workers;
+
+pub use telemetry::DEFAULT_CORS_ORIGINS;
+use database::{
+    DEFAULT_DATABASE_URL, DEFAULT_DB_ACQUIRE_TIMEOUT_SECS, DEFAULT_DB_CONNECT_BASE_DELAY_MS,
+    DEFAULT_DB_CONNECT_MAX_ATTEMPTS, DEFAULT_DB_CONNECT_MAX_DELAY_MS, DEFAULT_DB_CONNECT_TIMEOUT_SECS,
+    DEFAULT_DB_IDLE_TIMEOUT_SECS, DEFAULT_DB_MAX_CONNECTIONS, DEFAULT_DB_MIN_CONNECTIONS,
+    DEFAULT_DB_STATEMENT_TIMEOUT_SECS,
+};
+use jwt::DEFAULT_SECRET_KEY;
+use redis::{DEFAULT_REDIS_REQUIRED, DEFAULT_REDIS_URL};
+use telemetry::{
+    DEFAULT_APP_ENV, DEFAULT_LOG_LEVEL, DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+};
+use workers::{
+    DEFAULT_INDEXER_MAX_BATCH_SIZE, DEFAULT_RPC_HEALTH_RETRY_COUNT, DEFAULT_RPC_HEALTH_TIMEOUT_SECS,
+    DEFAULT_RPC_TIMEOUT_SECS, DEFAULT_STELLAR_RPC_URL, DEFAULT_WS_MAX_MISSED_PONGS,
+    DEFAULT_WS_MAX_SUBSCRIBER_LAG, DEFAULT_WS_PING_INTERVAL_SECS,
+};
+use redis::{DEFAULT_POOL_NEGATIVE_CACHE_TTL_SECS, POOL_CACHE_POSITIVE_TTL_SECS};
+use rate_limiting::{DEFAULT_REFERRAL_FEE_BPS, DEFAULT_TREASURY_FEE_BPS};
+
 const DEFAULT_HOST: &str = "0.0.0.0";
 const PRODUCTION_ENV_VALUE: &str = "production";
 const DEFAULT_PORT: u16 = 3000;
-const DEFAULT_DATABASE_URL: &str = "postgres://postgres:postgres@localhost:5432/predifi";
-const DEFAULT_DB_MAX_CONNECTIONS: u32 = 10;
-const DEFAULT_DB_MIN_CONNECTIONS: u32 = 1;
-const DEFAULT_DB_ACQUIRE_TIMEOUT_SECS: u64 = 30;
-const DEFAULT_DB_STATEMENT_TIMEOUT_SECS: u64 = 30;
-const DEFAULT_DB_IDLE_TIMEOUT_SECS: u64 = 600;
-const DEFAULT_DB_CONNECT_MAX_ATTEMPTS: u32 = 5;
-const DEFAULT_DB_CONNECT_BASE_DELAY_MS: u64 = 200;
-const DEFAULT_DB_CONNECT_MAX_DELAY_MS: u64 = 5_000;
-const DEFAULT_DB_CONNECT_TIMEOUT_SECS: u64 = 10;
-const DEFAULT_RPC_HEALTH_TIMEOUT_SECS: u64 = 2;
-const DEFAULT_RPC_HEALTH_RETRY_COUNT: u8 = 3;
-const DEFAULT_RPC_TIMEOUT_SECS: u64 = 30;
-const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = crate::constants::DEFAULT_SHUTDOWN_TIMEOUT_SECS;
-const DEFAULT_LOG_LEVEL: &str = "info";
-const DEFAULT_STELLAR_RPC_URL: &str = "https://soroban-testnet.stellar.org";
-const DEFAULT_TREASURY_FEE_BPS: u32 = 300;
-const DEFAULT_REFERRAL_FEE_BPS: u32 = 5000;
-const DEFAULT_REDIS_URL: &str = "redis://localhost:6379";
-const DEFAULT_REDIS_REQUIRED: bool = false;
-/// Default TTL, in seconds, for negative (pool-not-found) entries in the
-/// in-memory pool cache. Deliberately lower than the pool cache's positive
-/// TTL (10s, see `crate::pool_cache::POOL_CACHE_TTL`) per
-/// `PoolCache::with_negative_ttl`'s contract.
-const DEFAULT_POOL_NEGATIVE_CACHE_TTL_SECS: u64 = 5;
-/// Positive-entry TTL of the pool cache (`crate::pool_cache::POOL_CACHE_TTL`);
-/// the negative TTL must stay strictly below it.
-const POOL_CACHE_POSITIVE_TTL_SECS: u64 = 10;
-const DEFAULT_SECRET_KEY: &str = "predifi-dev-secret-do-not-use-in-production-32";
-const DEFAULT_APP_ENV: &str = "development";
-const DEFAULT_INDEXER_MAX_BATCH_SIZE: usize = crate::constants::DEFAULT_INDEXER_MAX_BATCH_SIZE;
-const DEFAULT_WS_PING_INTERVAL_SECS: u64 = 30;
-const DEFAULT_WS_MAX_MISSED_PONGS: u32 = 3;
-const DEFAULT_WS_MAX_SUBSCRIBER_LAG: u64 = 100;
-
-/// Origins allowed by default when `CORS_ALLOWED_ORIGINS` is not set.
-pub const DEFAULT_CORS_ORIGINS: &[&str] = &[
-    "http://localhost:3000",
-    "http://localhost:5173",
-    "https://predifi.app",
-];
 
 /// Runtime configuration loaded from environment variables.
 ///
