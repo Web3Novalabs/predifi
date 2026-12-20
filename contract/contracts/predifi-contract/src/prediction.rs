@@ -129,6 +129,12 @@ impl PredifiContract {
     ///   For private pools (`pool.private == true`), the invite key must match `pool.whitelist_key`
     ///   if the user is not already whitelisted or the pool creator. Public pools ignore this field.
     ///
+    /// # Returns
+    ///
+    /// Returns `Ok(())` after the prediction is recorded and the user's stake is transferred
+    /// to the contract. Returning `Err(PredifiError)` aborts the transaction without applying
+    /// storage updates or emitting prediction events.
+    ///
     /// # Prediction Cooldown Mechanism
     ///
     /// The contract enforces a configurable cooldown period between consecutive predictions
