@@ -12,6 +12,7 @@
 mod pools;
 mod predictions;
 mod referrals;
+mod bitrate;
 pub mod builders;
 pub mod explain;
 pub mod metrics;
@@ -86,6 +87,20 @@ pub use referrals::{
     get_referral_earnings,
     insert_referral_from_event,
     insert_referrals_bulk,
+};
+
+pub use bitrate::{
+    // Types
+    BitrateSwitchEvent,
+    BufferingEvent,
+    // Buffering event queries
+    insert_buffering_event,
+    get_recent_buffering_events,
+    get_buffering_metrics,
+    // Bitrate switch queries
+    insert_bitrate_switch_event,
+    get_bitrate_switch_history,
+    get_current_bitrate_tier,
 };
 
 use std::time::Duration;

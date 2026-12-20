@@ -20,6 +20,7 @@ pub mod errors;
 pub mod gdpr;
 pub mod geo_fencing;
 pub mod health;
+pub mod ipfs;
 pub mod jwt;
 pub mod jwt_security;
 pub mod merch_preorder;

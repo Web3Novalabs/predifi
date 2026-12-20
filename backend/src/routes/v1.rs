@@ -19,6 +19,9 @@ use crate::redis_cache::RedisCache;
 use crate::response::{error_codes, ApiResponse};
 use crate::validated_types::{BoundedI64, NonEmptyString, PoolSortBy, PoolStatus, StellarAddress};
 
+// Bitrate streaming routes
+pub mod bitrate;
+
 /// Standardized HTTP 500 response.
 ///
 /// Logs the underlying cause server-side (via `AppError::Internal`) and
@@ -2544,6 +2547,11 @@ pub fn router(
                 get(referral_estimate_handler),
             )
             .route("/markets/:id/predictions", get(get_market_predictions))
+            // Bitrate streaming routes
+            .route("/bandwidth/test", get(bitrate::test_bandwidth))
+            .route("/bandwidth/detect", post(bitrate::detect_viewer_bandwidth))
+            .route("/bandwidth/events", post(bitrate::report_buffering_event))
+            .route("/bandwidth/switch", post(bitrate::switch_bitrate_tier))
             .with_state(state.clone()),
         RateLimitTier::Read,
         trust_proxy_headers,
