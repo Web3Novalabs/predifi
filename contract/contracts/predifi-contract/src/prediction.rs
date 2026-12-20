@@ -1096,6 +1096,15 @@ impl PredifiContract {
         let pred_key = DataKey::Pred(user.clone(), pool_id);
         let existing_pred = env.storage().persistent().get::<_, Prediction>(&pred_key);
 
+        // Enforce venue capacity before recording a new ticket/attendance mint.
+        // Stake increases on an existing prediction do not consume capacity.
+        if existing_pred.is_none() {
+            if let Err(err) = Self::ensure_venue_capacity(&env, 1) {
+                Self::exit_reentrancy_guard(&env);
+                return Err(err);
+            }
+        }
+
         if config.max_predictions_per_user > 0 {
             // If user already has a prediction on this pool, allow increasing stake (same prediction)
             // If this is a new prediction for this pool, check if user has reached the limit
@@ -1169,6 +1178,7 @@ impl PredifiContract {
             // Increment participants_count in the pool struct and record the
             // participant address for on-chain mass refunds (#2299).
             pool.participants_count = pool.participants_count.saturating_add(1);
+            Self::bump_attendance_counter(&env);
             Self::record_pool_participant(&env, pool_id, &user);
 
             let count_key = DataKey::UsrPrdCnt(user.clone());

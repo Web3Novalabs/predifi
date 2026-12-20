@@ -62,10 +62,12 @@ mod treasury;
 mod creator_incentive;
 mod pool_template;
 mod age_verification;
+mod circuit_breaker;
 mod event_cancellation;
 mod workspace;
 mod sponsors;
 mod upgrade_auction;
+mod venue_capacity;
 #[cfg(test)]
 mod issues_2295_2296_2297_tests;
 #[cfg(test)]
@@ -77,11 +79,13 @@ use soroban_sdk::{
 };
 
 pub use age_verification::AgeProofRecord;
+pub use circuit_breaker::{CircuitBreakerConfig, CircuitBreakerState, CircuitBreakerStatus};
 pub use event_cancellation::{
     EventCancellationRecord, RefundCompletionStatus, RefundExecutionResult,
 };
 pub use sponsors::{SponsorBanner, SponsorReportEntry};
 pub use upgrade_auction::{UpgradeAuction, UpgradeAuctionStatus, UpgradeBid};
+pub use venue_capacity::VenueCapacityUpdatedEvent;
 pub use workspace::{
     EditConflict, SyncOutcome, Workspace, WorkspaceChange, WorkspaceComment, WorkspaceTask,
 };
@@ -624,6 +628,24 @@ pub enum ExtKey {
     PoolParticipants(u64),
     /// `CancelRefundState(pool_id)` -> `EventCancellationRecord` (Issue #2299)
     CancelRefundState(u64),
+    /// `VenueCapacity` -> `u32` (0 = unlimited)
+    VenueCapacity,
+    /// `AttendanceCounter` -> `u64`
+    AttendanceCounter,
+    /// `UpgradeAuction(auction_id)` -> `UpgradeAuction`
+    UpgradeAuction(u64),
+    /// `UpgradeAuctionCtr` -> `u64`
+    UpgradeAuctionCtr,
+    /// `UpgradeAuctionBids(auction_id)` -> `Vec<UpgradeBid>`
+    UpgradeAuctionBids(u64),
+    /// `CircuitBreakerConfig` -> `CircuitBreakerConfig`
+    CircuitBreakerConfig,
+    /// `CircuitBreakerState` -> `CircuitBreakerState`
+    CircuitBreakerState,
+    /// `CircuitBreakerWindow` -> `AnomalyWindow`
+    CircuitBreakerWindow,
+    /// `CircuitBreakerResumeApprovers` -> `Vec<Address>`
+    CircuitBreakerResumeApprovers,
 }
 
 // ── Events ───────────────────────────────────────────────────────────────────
