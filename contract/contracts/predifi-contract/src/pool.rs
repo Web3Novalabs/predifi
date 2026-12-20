@@ -953,6 +953,25 @@ impl PredifiContract {
     ///   `UNRESOLVED_OUTCOME` (`u32::MAX`), which is reserved for pools that have not
     ///   yet been decided.
     ///
+    /// # Returns
+    ///
+    /// Returns `Ok(())` after the operator's vote is recorded. If the vote reaches
+    /// `pool.required_resolutions`, the pool is finalized and `PoolResolvedEvent` is emitted.
+    /// Returning `Err(PredifiError)` aborts the resolution attempt without changing pool state.
+    ///
+    /// # Usage Example
+    ///
+    /// ```rust,no_run
+    /// # fn resolve_pool_example(
+    /// #     client: &predifi_contract::PredifiContractClient,
+    /// #     operator: soroban_sdk::Address,
+    /// #     pool_id: u64,
+    /// #     winning_outcome: u32,
+    /// # ) -> Result<(), predifi_contract::PredifiError> {
+    /// client.resolve_pool(&operator, &pool_id, &winning_outcome)
+    /// # }
+    /// ```
+    ///
     /// # Resolution Flow
     ///
     /// The resolution process follows a strict sequence of validations and vote tallies.
