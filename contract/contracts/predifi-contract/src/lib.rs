@@ -6,6 +6,9 @@ mod constants;
 mod currency_conversion;
 #[cfg(test)]
 mod currency_conversion_test;
+mod royalty_distribution;
+#[cfg(test)]
+mod royalty_distribution_test;
 #[cfg(test)]
 mod payout_proptests;
 mod price_feed;
@@ -29,6 +32,12 @@ pub use constants::*;
 pub use currency_conversion::{
     lock_exchange_rate, convert_checkout_currency, fetch_live_exchange_rate,
     ConversionResult, ExchangeRate, LockedExchangeRate, CurrencyError,
+};
+pub use royalty_distribution::{
+    set_royalty_splits, distribute_royalties, query_royalty_ledger,
+    query_recipient_royalties, query_entity_royalty_stats,
+    RoyaltySplitConfig, RoyaltySplitRecipient, RoyaltyDistributionRecord,
+    RecipientRoyaltySummary, EntityRoyaltyStats, RoyaltyError,
 };
 pub use price_feed_simple::PriceFeedAdapter;
 pub use safe_math::{RoundingMode, SafeMath};
