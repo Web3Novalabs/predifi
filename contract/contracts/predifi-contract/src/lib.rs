@@ -1,6 +1,9 @@
 #![no_std]
 #![allow(clippy::too_many_arguments)]
 
+mod achievement_badges;
+#[cfg(test)]
+mod achievement_badges_test;
 mod benchmark_test;
 mod constants;
 mod currency_conversion;
@@ -29,6 +32,12 @@ use soroban_sdk::{
 };
 
 pub use constants::*;
+pub use achievement_badges::{
+    mint_achievement_badge, check_milestone_eligibility, revoke_expired_badge,
+    get_user_achievement_summary, check_user_owns_badge,
+    AchievementBadge, AchievementError, Milestone, MilestoneType,
+    SoulboundProperties, BadgeMetadata, UserAchievementSummary,
+};
 pub use currency_conversion::{
     lock_exchange_rate, convert_checkout_currency, fetch_live_exchange_rate,
     ConversionResult, ExchangeRate, LockedExchangeRate, CurrencyError,
