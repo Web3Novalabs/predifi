@@ -437,3 +437,93 @@ proptest! {
         );
     }
 }
+
+// ─── multi_proportion ────────────────────────────────────────────────────────
+
+proptest! {
+    /// Splitting a pool across stakes that add up to the total hands out
+    /// exactly the pool in every rounding mode: one entry per stake, and
+    /// nothing created or lost to rounding.
+    #[test]
+    fn prop_multi_proportion_distributes_exactly_the_pool(
+        stakes in prop::collection::vec(1i128..=1_000_000_000i128, 1..20),
+        pool_balance in 0i128..=1_000_000_000_000i128,
+        rounding in rounding_modes(),
+    ) {
+        let total_stake: i128 = stakes.iter().sum();
+        let shares =
+            SafeMath::multi_proportion(&stakes, total_stake, pool_balance, rounding).unwrap();
+
+        prop_assert_eq!(shares.len(), stakes.len());
+        prop_assert_eq!(shares.iter().sum::<i128>(), pool_balance);
+    }
+
+    /// With floor rounding every entry but the last is exactly its floored
+    /// proportional share, and the last entry absorbs the rounding dust, which
+    /// is smaller than the number of entries.
+    #[test]
+    fn prop_multi_proportion_floor_shares_are_exact_and_last_takes_the_dust(
+        stakes in prop::collection::vec(1i128..=1_000_000_000i128, 1..20),
+        pool_balance in 0i128..=1_000_000_000_000i128,
+    ) {
+        let total_stake: i128 = stakes.iter().sum();
+        let shares = SafeMath::multi_proportion(
+            &stakes,
+            total_stake,
+            pool_balance,
+            RoundingMode::ProtocolFavor,
+        ).unwrap();
+
+        let last = stakes.len() - 1;
+        for i in 0..last {
+            prop_assert_eq!(shares[i], stakes[i] * pool_balance / total_stake);
+        }
+        let last_floor = stakes[last] * pool_balance / total_stake;
+        prop_assert!(shares[last] >= last_floor);
+        prop_assert!(shares[last] - last_floor < stakes.len() as i128);
+    }
+
+    /// A zero or negative total, a negative pool, or a negative stake anywhere
+    /// in the list is reported as an error, never a panic or a wrapped value.
+    #[test]
+    fn prop_multi_proportion_rejects_invalid_inputs(
+        before in prop::collection::vec(0i128..=1_000_000_000i128, 0..5),
+        negative_stake in i128::MIN..=-1i128,
+        after in prop::collection::vec(0i128..=1_000_000_000i128, 0..5),
+        non_positive_total in i128::MIN..=0i128,
+        negative_pool in i128::MIN..=-1i128,
+        rounding in rounding_modes(),
+    ) {
+        let mut with_negative = before.clone();
+        with_negative.push(negative_stake);
+        with_negative.extend(after.iter().copied());
+        let valid = [1i128, 2];
+
+        prop_assert_eq!(
+            SafeMath::multi_proportion(&with_negative, 1_000_000_000_000, 1_000, rounding),
+            Err(PrediFiError::ArithmeticError)
+        );
+        prop_assert_eq!(
+            SafeMath::multi_proportion(&valid, non_positive_total, 1_000, rounding),
+            Err(PrediFiError::ArithmeticError)
+        );
+        prop_assert_eq!(
+            SafeMath::multi_proportion(&valid, 3, negative_pool, rounding),
+            Err(PrediFiError::ArithmeticError)
+        );
+    }
+
+    /// A stake-times-pool product that does not fit in `i128` is rejected
+    /// instead of wrapping.
+    #[test]
+    fn prop_multi_proportion_rejects_product_overflow(
+        first_stake in 2i128..=1_000_000i128,
+        pool_balance in (i128::MAX / 2 + 1)..=i128::MAX,
+        rounding in rounding_modes(),
+    ) {
+        prop_assert_eq!(
+            SafeMath::multi_proportion(&[first_stake, 1], first_stake + 1, pool_balance, rounding),
+            Err(PrediFiError::InvalidAmount)
+        );
+    }
+}
