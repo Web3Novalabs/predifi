@@ -175,23 +175,23 @@ fn check_anomaly_threshold_trips_on_volume_and_tx_count_and_resets_window() {
         .configure_circuit_breaker(&c.admin1, &60u64, &500i128, &3u32, &2u32);
 
     // Within limits.
-    assert!(!c.client.check_anomaly_threshold(&200i128));
-    assert!(!c.client.check_anomaly_threshold(&200i128));
+    assert!(!c.client.check_anomaly_threshold(&c.admin1, &200i128));
+    assert!(!c.client.check_anomaly_threshold(&c.admin1, &200i128));
     assert!(!c.client.is_contract_paused());
 
     // Advance past window -> counters reset, so 200 more does not trip.
     env.ledger().with_mut(|li| li.timestamp = 1_100);
-    assert!(!c.client.check_anomaly_threshold(&200i128));
+    assert!(!c.client.check_anomaly_threshold(&c.admin1, &200i128));
     assert!(!c.client.is_contract_paused());
 
     // Exceed volume threshold within the same window -> trips circuit breaker!
-    assert!(c.client.check_anomaly_threshold(&400i128));
+    assert!(c.client.check_anomaly_threshold(&c.admin1, &400i128));
     assert!(c.client.is_contract_paused());
     assert!(c.client.get_circuit_breaker_status().active);
 
     // Negative amounts are rejected.
     assert_eq!(
-        c.client.try_check_anomaly_threshold(&-1i128),
+        c.client.try_check_anomaly_threshold(&c.admin1, &-1i128),
         Err(Ok(PredifiError::InvalidAmount))
     );
 
@@ -201,10 +201,10 @@ fn check_anomaly_threshold_trips_on_volume_and_tx_count_and_resets_window() {
     assert!(!c.client.is_contract_paused());
 
     // Now test transaction-count threshold (> 3 tx in window).
-    assert!(!c.client.check_anomaly_threshold(&10i128));
-    assert!(!c.client.check_anomaly_threshold(&10i128));
-    assert!(!c.client.check_anomaly_threshold(&10i128));
-    assert!(c.client.check_anomaly_threshold(&10i128));
+    assert!(!c.client.check_anomaly_threshold(&c.admin1, &10i128));
+    assert!(!c.client.check_anomaly_threshold(&c.admin1, &10i128));
+    assert!(!c.client.check_anomaly_threshold(&c.admin1, &10i128));
+    assert!(c.client.check_anomaly_threshold(&c.admin1, &10i128));
     assert!(c.client.is_contract_paused());
 }
 
