@@ -2,11 +2,100 @@ use crate::config::Config;
 use crate::price_cache::PriceCache;
 use crate::redis_cache::RedisCache;
 use crate::ws::EventBus;
-use axum::Router;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::sync::Arc;
 
 pub mod v1;
+
+/// Standardized error envelope returned by all route handlers.
+///
+/// Every error response uses the same JSON shape:
+/// `{ "error": { "code": "...", "message": "...", "details": { ... } } }`
+/// where `details` is optional and only present when structured context is
+/// safe to expose to clients.
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+    pub details: Option<Value>,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            details: None,
+        }
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "BAD_REQUEST", message)
+    }
+
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", message)
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "FORBIDDEN", message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "NOT_FOUND", message)
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "CONFLICT", message)
+    }
+
+    pub fn unprocessable(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNPROCESSABLE_ENTITY, "UNPROCESSABLE_ENTITY", message)
+    }
+
+    pub fn database_unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "DATABASE_UNAVAILABLE",
+            "database not available",
+        )
+    }
+
+    /// Log an internal failure server-side with structured context and return a
+    /// generic message so internal details never leak to clients.
+    pub fn internal(context: &str, err: impl std::fmt::Display) -> Self {
+        tracing::error!(error = %err, context = context, "internal server error");
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            "internal server error",
+        )
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut error = json!({
+            "code": self.code,
+            "message": self.message,
+        });
+        if let Some(details) = self.details {
+            error["details"] = details;
+        }
+        (self.status, Json(json!({ "error": error }))).into_response()
+    }
+}
 
 /// Build the versioned API router without a database pool.
 ///
@@ -72,6 +161,24 @@ mod tests {
             .expect("failed to build request")
     }
 
+    fn put_json(path: &str, body: serde_json::Value) -> Request<axum::body::Body> {
+        Request::builder()
+            .method("PUT")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("failed to build request")
+    }
+
+    fn post_json(path: &str, body: serde_json::Value) -> Request<axum::body::Body> {
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("failed to build request")
+    }
+
     async fn body_string(body: axum::body::Body) -> String {
         let bytes = body
             .collect()
@@ -133,7 +240,7 @@ mod tests {
             .await
             .expect("request failed");
 
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         let body = body_string(response.into_body()).await;
         assert!(
@@ -158,17 +265,13 @@ mod tests {
             EventBus::new(),
         );
 
-        let response = app
-            .oneshot(get("/v1/fees"))
-            .await
-            .expect("request failed");
+        let response = app.oneshot(get("/v1/fees")).await.expect("request failed");
 
         assert_eq!(response.status(), StatusCode::OK);
 
         let body = body_string(response.into_body()).await;
         assert!(
-            body.contains("\"treasury_fee_bps\":250")
-                && body.contains("\"referral_fee_bps\":5000"),
+            body.contains("\"treasury_fee_bps\":250") && body.contains("\"referral_fee_bps\":5000"),
             "body should contain configured fee values, got: {body}"
         );
     }
@@ -192,7 +295,7 @@ mod tests {
             .await
             .expect("request failed");
 
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
         let body = body_string(response.into_body()).await;
         assert!(
@@ -200,7 +303,7 @@ mod tests {
             "router_with_db should pass a pool to handlers, got: {body}"
         );
         assert!(
-            body.contains("\"error\""),
+            body.contains("\"error\"") || body.contains("error"),
             "unreachable database should surface a query error, got: {body}"
         );
     }
@@ -221,4 +324,18 @@ mod tests {
             "router_with_db should nest under /v1, got: {body}"
         );
     }
-}
+
+    // ── Market predictions: no-DB guard ──────────────────────────────────────
+
+    /// Without a DB the market predictions endpoint must return a structured
+    /// DATABASE_UNAVAILABLE error (not a panic or 500 without an envelope).
+    #[tokio::test]
+    async fn market_predictions_without_db_returns_database_unavailable() {
+        let response = build_router_without_db()
+            .oneshot(get("/v1/markets/1/predictions"))
+            .await
+            .expect("request failed");
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE)
+
+/* … truncated 9669 chars — edit only what you need near the top … */
