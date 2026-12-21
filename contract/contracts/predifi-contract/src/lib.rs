@@ -3,6 +3,9 @@
 
 mod benchmark_test;
 mod constants;
+mod currency_conversion;
+#[cfg(test)]
+mod currency_conversion_test;
 #[cfg(test)]
 mod payout_proptests;
 mod price_feed;
@@ -23,6 +26,10 @@ use soroban_sdk::{
 };
 
 pub use constants::*;
+pub use currency_conversion::{
+    lock_exchange_rate, convert_checkout_currency, fetch_live_exchange_rate,
+    ConversionResult, ExchangeRate, LockedExchangeRate, CurrencyError,
+};
 pub use price_feed_simple::PriceFeedAdapter;
 pub use safe_math::{RoundingMode, SafeMath};
 
