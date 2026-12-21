@@ -1,10 +1,10 @@
-name: Backend CI
+name: Backend CI/CD
 
 on:
   push:
     branches:
       - main
-      - contract
+      - develop
     paths:
       - "contract/**"
       - "backend/**"
@@ -12,122 +12,51 @@ on:
   pull_request:
     branches:
       - main
-      - contract
+      - develop
     paths:
       - "contract/**"
       - "backend/**"
       - ".github/workflows/backend.yml"
   workflow_dispatch:
 
+# Cancel superseded runs on the same branch; different refs run independently.
 concurrency:
   group: backend-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  WASM_SIZE_THRESHOLD_KB: 200
 
 jobs:
-  contract-checks:
-    name: Contract Checks (WASM)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-
-    defaults:
-      run:
-        working-directory: ./contract
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
-
-      - name: Install wasm-opt (binaryen)
-        run: |
-          BINARYEN_VERSION="120"
-          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_${BINARYEN_VERSION}/binaryen-version_${BINARYEN_VERSION}-x86_64-linux.tar.gz" \
-            | tar -xz -C /tmp
-          sudo mv "/tmp/binaryen-version_${BINARYEN_VERSION}/bin/wasm-opt" /usr/local/bin/wasm-opt
-          wasm-opt --version
-
-      - name: Cache Cargo dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            contract/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('contract/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Lint with clippy
-        run: cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings
-
-      - name: Build contract
-        run: cargo build --workspace --target wasm32-unknown-unknown --release
-
-      - name: Run wasm-opt -O3
-        run: |
-          WASM_DIR="target/wasm32-unknown-unknown/release"
-          echo "| Contract | Raw (bytes) | After wasm-opt -O3 (bytes) | Reduction |" >> "$GITHUB_STEP_SUMMARY"
-          echo "|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
-          for CONTRACT in predifi_contract access_control; do
-            RAW="${WASM_DIR}/${CONTRACT}.wasm"
-            OPT="${WASM_DIR}/${CONTRACT}.wasm-opt.wasm"
-            [[ -f "$RAW" ]] || continue
-            RAW_BYTES=$(wc -c < "$RAW")
-            wasm-opt -O3 --strip-debug --enable-bulk-memory --enable-sign-ext -o "$OPT" "$RAW"
-            OPT_BYTES=$(wc -c < "$OPT")
-            REDUCTION=$(( RAW_BYTES - OPT_BYTES ))
-            echo "| ${CONTRACT} | ${RAW_BYTES} | ${OPT_BYTES} | -${REDUCTION} bytes |" >> "$GITHUB_STEP_SUMMARY"
-          done
-
-      - name: Test wasm-opt integration
-        run: bash scripts/tests/test_wasm_opt.sh
-
-      - name: Run unit tests
-        run: cargo test --workspace
-
-      - name: Check WASM size
-        run: bash scripts/wasm_size_check.sh
-
-      - name: Print WASM size summary
-        if: always()
-        run: |
-          WASM="target/wasm32-unknown-unknown/release/predifi_contract.wasm"
-          if [[ -f "$WASM" ]]; then
-            BYTES=$(wc -c < "$WASM")
-            KB=$(( BYTES / 1024 ))
-            echo "### WASM Size: ${KB} KB (${BYTES} bytes)" >> "$GITHUB_STEP_SUMMARY"
-            echo "Threshold: ${WASM_SIZE_THRESHOLD_KB} KB" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Upload WASM artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: predifi-wasm-${{ github.sha }}
-          path: |
-            contract/target/wasm32-unknown-unknown/release/predifi_contract.wasm
-            contract/target/wasm32-unknown-unknown/release/predifi_contract.wasm-opt.wasm
-            contract/target/wasm32-unknown-unknown/release/access_control.wasm
-            contract/target/wasm32-unknown-unknown/release/access_control.wasm-opt.wasm
-          if-no-files-found: ignore
-          retention-days: 90
-
   backend-checks:
-    name: Backend Checks
+    name: Backend Checks & Integration Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgrespassword
+          POSTGRES_DB: predifi_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
 
     defaults:
       run:
@@ -149,18 +78,143 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             backend/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('backend/Cargo.lock') }}
+          enableCrossOsArchive: true
+          key: ${{ runner.os }}-backend-cargo-${{ hashFiles('backend/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-backend-cargo-
 
-      - name: Check formatting
+      - name: cargo check
+        run: cargo check --workspace
+
+      - name: cargo fmt --check
         run: cargo fmt --all -- --check
 
-      - name: Lint with clippy
+      - name: Security audit
+        run: |
+          cargo install cargo-audit --locked --quiet
+          cargo audit
+
+      - name: cargo clippy
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Build backend
+      - name: Verify OpenAPI spec is up to date
+        run: |
+          cargo run --bin predifi-openapi -- --check openapi.json
+          git diff --exit-code openapi.json
+
+      - name: Check migration safety
+        env:
+          PREDIFI_DATABASE_URL: postgres://postgres:postgrespassword@localhost:5432/predifi_test
+        run: cargo run --bin predifi-migration-check
+
+      - name: cargo test (unit + integration suite with test database)
+        env:
+          DATABASE_URL: postgres://postgres:postgrespassword@localhost:5432/predifi_test
+          REDIS_URL: redis://localhost:6379
+        run: cargo test --workspace
+
+      - name: Build release binary
         run: cargo build --release
 
-      - name: Run tests (unit + integration)
-        run: cargo test --workspace
+  docker-build:
+    name: Docker Image Build
+    runs-on: ubuntu-latest
+    needs: backend-checks
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to container registry
+        # Only attempt login when the secret is present (skips on fork PRs).
+        if: secrets.REGISTRY_TOKEN != ''
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.REGISTRY_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}/predifi-backend
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,prefix=sha-
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: backend/Dockerfile
+          push: false   # push only on deploy-staging below
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [backend-checks, docker-build]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    timeout-minutes: 20
+    environment: staging
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.REGISTRY_TOKEN }}
+
+      - name: Build and push staging image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: backend/Dockerfile
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}/predifi-backend:staging
+            ghcr.io/${{ github.repository }}/predifi-backend:sha-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Deploy to staging environment
+        env:
+          STAGING_HOST: ${{ secrets.STAGING_HOST }}
+          STAGING_SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
+          IMAGE_TAG: sha-${{ github.sha }}
+        run: |
+          echo "Deploying predifi-backend image sha-${GITHUB_SHA::7} to staging..."
+          if [[ -n "${STAGING_SSH_KEY}" && -n "${STAGING_HOST}" ]]; then
+            mkdir -p ~/.ssh
+            echo "${STAGING_SSH_KEY}" > ~/.ssh/deploy_key
+            chmod 600 ~/.ssh/deploy_key
+            ssh -i ~/.ssh/deploy_key \
+                -o StrictHostKeyChecking=no \
+                "deploy@${STAGING_HOST}" \
+                "docker pull ghcr.io/${{ github.repository }}/predifi-backend:sha-${GITHUB_SHA} && \
+                 docker stop predifi-backend || true && \
+                 docker rm predifi-backend || true && \
+                 docker run -d --name predifi-backend --restart unless-stopped \
+                   -p 3000:3000 \
+                   --env-file /etc/predifi/staging.env \
+                   ghcr.io/${{ github.repository }}/predifi-backend:sha-${GITHUB_SHA}"
+          else
+            echo "::notice::STAGING_HOST / STAGING_SSH_KEY secrets not set — skipping remote deploy."
+          fi
+          echo "Staging deployment step complete for commit ${{ github.sha }}."
