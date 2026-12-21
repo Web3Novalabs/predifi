@@ -70,6 +70,8 @@ mod upgrade_auction;
 mod issues_2295_2296_2297_tests;
 #[cfg(test)]
 mod issue_2299_tests;
+#[cfg(test)]
+mod issues_2145_2146_2147_2149_tests;
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, symbol_short, token,
