@@ -144,3 +144,16 @@ button {
 .dark-scroll {
   scrollbar-color: #37b7c3 #1a1a1a;
 }
+
+/* ── Theme transition animation ── */
+.theme-transition,
+.theme-transition *,
+.theme-transition *:before,
+.theme-transition *:after {
+  transition: background-color 300ms ease, color 300ms ease, border-color 300ms ease !important;
+}
+
+/* Smooth theme toggle without full page transition */
+html.theme-transition {
+  transition: background-color 300ms ease, color 300ms ease !important;
+}

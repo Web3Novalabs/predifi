@@ -3,6 +3,7 @@ import { DM_Mono } from "next/font/google";
 import "./globals.css";
 import { SWRProvider } from "@/components/providers/SWRProvider";
 import { NetworkGuardProvider } from "@/components/providers/NetworkGuardProvider";
+import { ThemeProvider } from "@/components/providers/ThemeProvider";
 import { ToastProvider } from "@/components/ui";
 
 const SITE_DESCRIPTION =
@@ -100,11 +101,13 @@ export default function RootLayout({
         <style>{`.hero-critical{min-height:calc(100vh - 40px);display:flex;flex-direction:column;align-items:center;text-align:center}`}</style>
       </head>
       <body className={`antialiased text-sm ${dmMono.variable}`}>
-        <SWRProvider>
-          <NetworkGuardProvider>
-            <ToastProvider>{children}</ToastProvider>
-          </NetworkGuardProvider>
-        </SWRProvider>
+        <ThemeProvider>
+          <SWRProvider>
+            <NetworkGuardProvider>
+              <ToastProvider>{children}</ToastProvider>
+            </NetworkGuardProvider>
+          </SWRProvider>
+        </ThemeProvider>
       </body>
     </html>
   );
