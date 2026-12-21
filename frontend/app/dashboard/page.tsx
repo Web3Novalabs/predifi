@@ -24,6 +24,7 @@ import type { Metadata } from "next";
 
 export const metadata: Metadata = { title: "Dashboard" };
 import { DashboardMetrics } from "@/components/dashboard/DashboardMetrics";
+import { ErrorBoundary } from "@/components/ui/error-boundary";
 
 // ---------------------------------------------------------------------------
 // Below-the-fold dashboard components — loaded lazily
@@ -35,8 +36,8 @@ import { DashboardMetrics } from "@/components/dashboard/DashboardMetrics";
  */
 const BalanceSection = dynamic(
   () =>
-    import("@/components/dashboard/BalanceSection").then(
-      (mod) => mod.BalanceSection,
+    import("@/components/dashboard/BalanceSectionContainer").then(
+      (mod) => mod.BalanceSectionContainer,
     ),
   {
     loading: () => (
@@ -102,7 +103,11 @@ const PoolsList = dynamic(
 
 export default function DashboardPage() {
   return (
-    <div className="min-h-screen bg-[#0A0A0A] p-6 lg:p-8 space-y-8">
+    <main
+      id="main-content"
+      tabIndex={-1}
+      className="min-h-screen bg-[#0A0A0A] p-6 lg:p-8 space-y-8"
+    >
       {/* Header */}
       <div className="space-y-1">
         <h1 className="text-3xl font-bold text-white">My Dashboard</h1>
@@ -113,7 +118,9 @@ export default function DashboardPage() {
       </div>
 
       {/* Metric Cards — above the fold; eagerly loaded */}
-      <DashboardMetrics />
+      <ErrorBoundary section="Dashboard metrics" context="dashboard.metrics">
+        <DashboardMetrics />
+      </ErrorBoundary>
 
       {/* Charts Section — below the fold; lazily loaded */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -122,16 +129,18 @@ export default function DashboardPage() {
           on large screens where the layout is side-by-side.
         */}
         <div className="lg:col-span-1 h-[280px] sm:h-[300px] lg:h-[360px]">
-          <Suspense
-            fallback={
-              <div
-                className="h-full w-full animate-pulse bg-zinc-800/50 rounded-xl"
-                aria-hidden="true"
-              />
-            }
-          >
-            <BalanceSection />
-          </Suspense>
+          <ErrorBoundary section="Balance overview" context="dashboard.balance">
+            <Suspense
+              fallback={
+                <div
+                  className="h-full w-full animate-pulse bg-zinc-800/50 rounded-xl"
+                  aria-hidden="true"
+                />
+              }
+            >
+              <BalanceSection />
+            </Suspense>
+          </ErrorBoundary>
         </div>
         {/*
           Chart card: more vertical space on large screens so bars are clearly
@@ -139,46 +148,52 @@ export default function DashboardPage() {
           moderate height is fine.
         */}
         <div className="lg:col-span-2 h-[280px] sm:h-[300px] lg:h-[360px]">
-          <Suspense
-            fallback={
-              <div
-                className="h-full w-full animate-pulse bg-zinc-800/50 rounded-xl"
-                aria-hidden="true"
-              />
-            }
-          >
-            <StakedChart />
-          </Suspense>
+          <ErrorBoundary section="Staked chart" context="dashboard.staked-chart">
+            <Suspense
+              fallback={
+                <div
+                  className="h-full w-full animate-pulse bg-zinc-800/50 rounded-xl"
+                  aria-hidden="true"
+                />
+              }
+            >
+              <StakedChart />
+            </Suspense>
+          </ErrorBoundary>
         </div>
       </div>
 
       {/* Activity Section — below the fold; lazily loaded */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-1">
-          <Suspense
-            fallback={
-              <div
-                className="h-[300px] w-full animate-pulse bg-zinc-800/50 rounded-xl"
-                aria-hidden="true"
-              />
-            }
-          >
-            <PredictionList />
-          </Suspense>
+          <ErrorBoundary section="Predictions" context="dashboard.predictions">
+            <Suspense
+              fallback={
+                <div
+                  className="h-[300px] w-full animate-pulse bg-zinc-800/50 rounded-xl"
+                  aria-hidden="true"
+                />
+              }
+            >
+              <PredictionList />
+            </Suspense>
+          </ErrorBoundary>
         </div>
         <div className="lg:col-span-2">
-          <Suspense
-            fallback={
-              <div
-                className="h-[400px] w-full animate-pulse bg-zinc-800/50 rounded-xl"
-                aria-hidden="true"
-              />
-            }
-          >
-            <PoolsList />
-          </Suspense>
+          <ErrorBoundary section="Pools" context="dashboard.pools">
+            <Suspense
+              fallback={
+                <div
+                  className="h-[400px] w-full animate-pulse bg-zinc-800/50 rounded-xl"
+                  aria-hidden="true"
+                />
+              }
+            >
+              <PoolsList />
+            </Suspense>
+          </ErrorBoundary>
         </div>
       </div>
-    </div>
+    </main>
   );
 }
