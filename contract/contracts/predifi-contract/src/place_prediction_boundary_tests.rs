@@ -364,6 +364,55 @@ fn test_prediction_at_exact_pool_start_time_succeeds() {
     assert_eq!(ctx.client.get_pool(&pool_id).total_stake, 250);
 }
 
+#[test]
+fn test_prediction_one_second_before_pool_end_time_succeeds() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    let bettor = Address::generate(&env);
+    ctx.token_admin.mint(&bettor, &250);
+
+    let end_time = 10_000u64;
+    let pool_id = ctx.client.create_pool(
+        &bettor,
+        &end_time,
+        &ctx.token_address,
+        &2u32,
+        &symbol_short!("Sports"),
+        &base_config(&env),
+    );
+
+    env.ledger().with_mut(|li| li.timestamp = end_time - 1);
+    ctx.client
+        .place_prediction(&bettor, &pool_id, &250, &0, &None, &None);
+
+    assert_eq!(ctx.client.get_pool(&pool_id).total_stake, 250);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #80)")]
+fn test_prediction_at_exact_pool_end_time_is_rejected() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    let bettor = Address::generate(&env);
+    ctx.token_admin.mint(&bettor, &250);
+
+    let end_time = 10_000u64;
+    let pool_id = ctx.client.create_pool(
+        &bettor,
+        &end_time,
+        &ctx.token_address,
+        &2u32,
+        &symbol_short!("Sports"),
+        &base_config(&env),
+    );
+
+    env.ledger().with_mut(|li| li.timestamp = end_time);
+    ctx.client
+        .place_prediction(&bettor, &pool_id, &250, &0, &None, &None);
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // 5. `i128::MAX` STAKE
 // ═══════════════════════════════════════════════════════════════════════════
