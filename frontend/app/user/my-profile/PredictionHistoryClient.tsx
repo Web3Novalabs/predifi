@@ -1,137 +1,158 @@
 "use client";
 
-import { useState } from "react";
-import { cn } from "@/lib/utils";
-import { formatUtcDateTime } from "@/lib/date";
+import { useContext } from "react";
+import dynamic from "next/dynamic";
+import Link from "next/link";
+import { Wallet, ArrowUpRight } from "lucide-react";
+import { useCurrentUserAddress } from "@/lib/hooks/useCurrentUserAddress";
+import { useProfile } from "@/lib/hooks/useProfile";
+import { WalletContext } from "@/lib/context/WalletContext";
+import { Button, Skeleton } from "@/components/ui";
+import { ProfileHeader } from "@/components/profile/ProfileHeader";
+import { ProfileStatsGrid } from "@/components/profile/ProfileStatsGrid";
+import { ActivePositionsSection } from "@/components/profile/ActivePositionsSection";
+import { ClaimStatusSection } from "@/components/profile/ClaimStatusSection";
+import { PredictionHistoryTable } from "@/components/profile/PredictionHistoryTable";
+import type { PerformanceChartsProps } from "@/components/profile/PerformanceCharts";
 
-type PredictionStatus = "Active" | "Won" | "Lost" | "Pending";
+/**
+ * Dynamically import the recharts-based performance charts so the recharts
+ * library (and its d3 dependencies) is code-split into its own chunk instead
+ * of inflating the initial profile bundle (#1939).
+ */
+const PerformanceCharts = dynamic<PerformanceChartsProps>(
+  () =>
+    import("@/components/profile/PerformanceCharts").then(
+      (mod) => mod.PerformanceCharts,
+    ),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="space-y-4">
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          <Skeleton className="h-[320px] lg:col-span-2 rounded-xl" />
+          <Skeleton className="h-[320px] rounded-xl" />
+        </div>
+        <Skeleton className="h-[260px] w-full rounded-xl" />
+      </div>
+    ),
+  },
+);
 
-interface PredictionHistoryEntry {
-  id: string;
-  pool: string;
-  outcome: string;
-  stake: string;
-  payout: string;
-  status: PredictionStatus;
-  date: string;
+export interface PredictionHistoryClientProps {
+  /** Optional Stellar address to inspect instead of the connected wallet. */
+  addressOverride?: string;
 }
 
-const MOCK_PREDICTIONS: PredictionHistoryEntry[] = [
-  { id: "1", pool: "BTC above $125k by Dec 2025", outcome: "Yes", stake: "50 XLM", payout: "127.50 XLM", status: "Won",     date: "2025-06-01T14:00:00Z" },
-  { id: "2", pool: "ETH flips BTC market cap",    outcome: "No",  stake: "30 XLM", payout: "—",           status: "Active",  date: "2025-06-10T09:30:00Z" },
-  { id: "3", pool: "XLM price above $1.00 Q3",   outcome: "Yes", stake: "20 XLM", payout: "—",           status: "Pending", date: "2025-06-15T11:00:00Z" },
-  { id: "4", pool: "Fed rate cut before Nov",     outcome: "Yes", stake: "40 XLM", payout: "—",           status: "Lost",    date: "2025-05-20T16:45:00Z" },
-  { id: "5", pool: "Stellar mainnet upgrade v21", outcome: "Yes", stake: "25 XLM", payout: "62.50 XLM",   status: "Won",     date: "2025-05-05T08:00:00Z" },
-];
+export function PredictionHistoryClient({
+  addressOverride,
+}: PredictionHistoryClientProps) {
+  const connectedAddress = useCurrentUserAddress();
+  const walletCtx = useContext(WalletContext);
+  const displayAddress = addressOverride?.trim() || connectedAddress;
+  const isViewingPublicAddress = Boolean(
+    addressOverride &&
+      connectedAddress &&
+      addressOverride.trim() !== connectedAddress,
+  ) || Boolean(addressOverride && !connectedAddress);
 
-const STATUS_STYLES: Record<PredictionStatus, string> = {
-  Active:  "bg-blue-500/20 text-blue-400",
-  Won:     "bg-emerald-500/20 text-emerald-400",
-  Lost:    "bg-red-500/20 text-red-400",
-  Pending: "bg-yellow-500/20 text-yellow-400",
-};
-
-type Tab = "All" | PredictionStatus;
-const TABS: Tab[] = ["All", "Active", "Won", "Lost", "Pending"];
-
-export function PredictionHistoryClient() {
-  const [activeTab, setActiveTab] = useState<Tab>("All");
-
-  const filtered = activeTab === "All"
-    ? MOCK_PREDICTIONS
-    : MOCK_PREDICTIONS.filter((p) => p.status === activeTab);
-
-  const totalStaked = MOCK_PREDICTIONS.reduce((sum, p) => sum + parseFloat(p.stake), 0);
-  const won = MOCK_PREDICTIONS.filter((p) => p.status === "Won");
-  const winRate = Math.round((won.length / MOCK_PREDICTIONS.length) * 100);
-  const totalEarned = won.reduce((sum, p) => sum + parseFloat(p.payout) || 0, 0);
+  const { profile, isLoading, isError, refresh } = useProfile(displayAddress);
+  const stats = profile?.stats;
+  const claims = profile?.claims ?? [];
+  const performance = profile?.performance ?? [];
 
   return (
-    <div className="min-h-screen bg-[#0A0A0A] p-6 lg:p-8 space-y-8">
-      {/* Profile header */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center gap-5">
-        <div className="w-16 h-16 rounded-full bg-gradient-to-br from-[#37B7C3]/40 to-indigo-500/40 border border-white/10 flex-shrink-0" />
-        <div>
-          <h1 className="text-2xl font-bold text-white">My Profile</h1>
-          <p className="text-zinc-400 text-xs mt-0.5 font-mono">GDRX…7K4P</p>
-        </div>
-      </div>
+    <main
+      id="main-content"
+      tabIndex={-1}
+      className="min-h-screen bg-[#0A0A0A] p-6 lg:p-8"
+    >
+      <div className="mx-auto max-w-6xl space-y-8">
+        <ProfileHeader
+          displayAddress={displayAddress}
+          isViewingPublicAddress={isViewingPublicAddress}
+          onRefresh={refresh}
+          isLoading={isLoading}
+        />
 
-      {/* Stats row */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-        {[
-          { label: "Total Predictions", value: MOCK_PREDICTIONS.length },
-          { label: "Win Rate",          value: `${winRate}%` },
-          { label: "Total Staked",      value: `${totalStaked} XLM` },
-          { label: "Total Earned",      value: `${totalEarned} XLM` },
-        ].map(({ label, value }) => (
-          <div key={label} className="rounded-xl border border-zinc-800 bg-zinc-900 p-4 space-y-1">
-            <p className="text-[10px] text-zinc-500 uppercase tracking-wider">{label}</p>
-            <p className="text-lg font-bold text-white font-mono">{value}</p>
-          </div>
-        ))}
-      </div>
-
-      {/* Predictions history */}
-      <div className="space-y-4">
-        <h2 className="text-base font-semibold text-white">Prediction History</h2>
-
-        {/* Tabs */}
-        <div className="flex items-center gap-1 border-b border-zinc-800 overflow-x-auto">
-          {TABS.map((tab) => (
-            <button
-              key={tab}
-              type="button"
-              onClick={() => setActiveTab(tab)}
-              className={cn(
-                "px-4 py-2.5 text-sm font-medium transition-colors relative whitespace-nowrap",
-                activeTab === tab
-                  ? "text-[#37B7C3]"
-                  : "text-zinc-500 hover:text-zinc-300",
-              )}
-            >
-              {tab}
-              {activeTab === tab && (
-                <span className="absolute bottom-0 left-0 w-full h-0.5 bg-[#37B7C3]" />
-              )}
-            </button>
-          ))}
-        </div>
-
-        {/* Table */}
-        {filtered.length === 0 ? (
-          <p className="text-center py-10 text-zinc-500 text-sm">No predictions found.</p>
-        ) : (
-          <div className="rounded-xl border border-zinc-800 overflow-hidden">
-            {/* Header */}
-            <div className="hidden sm:grid grid-cols-6 px-4 py-2.5 bg-zinc-900 text-[10px] text-zinc-500 uppercase tracking-wider border-b border-zinc-800">
-              <span className="col-span-2">Pool</span>
-              <span>Outcome</span>
-              <span>Stake</span>
-              <span>Payout</span>
-              <span>Status</span>
+        {!displayAddress ? (
+          <section
+            aria-label="Connect wallet prompt"
+            className="rounded-2xl border border-zinc-800 bg-[#121212] p-8 sm:p-12 text-center space-y-4"
+          >
+            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-[#37B7C3]/10 border border-[#37B7C3]/20 text-[#37B7C3]">
+              <Wallet className="h-6 w-6" aria-hidden="true" />
             </div>
-            {/* Rows */}
-            {filtered.map((p) => (
-              <div
-                key={p.id}
-                className="grid grid-cols-2 sm:grid-cols-6 items-center gap-2 px-4 py-3 border-b border-zinc-800/50 last:border-0 hover:bg-white/[0.02] transition-colors"
+            <div className="space-y-1.5 max-w-md mx-auto">
+              <h2 className="text-lg font-semibold text-white">
+                Connect your wallet to view your profile
+              </h2>
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                See your prediction history, win/loss ratio, total earnings, active
+                positions, claim status across pools, and performance charts over time.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+              {walletCtx && (
+                <Button
+                  type="button"
+                  onClick={() => void walletCtx.connect()}
+                  disabled={walletCtx.isConnecting}
+                >
+                  {walletCtx.isConnecting ? "Connecting..." : "Connect Wallet"}
+                </Button>
+              )}
+              <Link
+                href="/user/pool-market"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 px-4 py-2 text-xs font-medium text-zinc-200 hover:border-zinc-500 hover:text-white transition-colors"
               >
-                <div className="col-span-2 sm:col-span-2 min-w-0">
-                  <p className="text-sm text-white truncate">{p.pool}</p>
-                  <p className="text-[10px] text-zinc-500 mt-0.5">{formatUtcDateTime(p.date)}</p>
-                </div>
-                <span className="text-sm text-zinc-300 hidden sm:block">{p.outcome}</span>
-                <span className="text-sm font-mono text-zinc-300 hidden sm:block">{p.stake}</span>
-                <span className="text-sm font-mono text-zinc-300 hidden sm:block">{p.payout}</span>
-                <span className={cn("text-[10px] font-semibold px-2 py-1 rounded-full w-fit", STATUS_STYLES[p.status])}>
-                  {p.status}
-                </span>
-              </div>
-            ))}
+                Explore Pools
+                <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </Link>
+            </div>
+          </section>
+        ) : isError ? (
+          <div
+            role="alert"
+            className="flex flex-col items-center justify-center gap-3 rounded-xl border border-zinc-800 bg-zinc-900 py-12 text-zinc-400"
+          >
+            <p>Couldn&apos;t load profile data for this address.</p>
+            <button
+              type="button"
+              onClick={refresh}
+              className="text-sm font-medium text-[#37B7C3] hover:underline"
+            >
+              Try again
+            </button>
           </div>
+        ) : (
+          <>
+            <ProfileStatsGrid
+              stats={stats}
+              claims={claims}
+              isLoading={isLoading}
+            />
+
+            {isLoading || !stats ? (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                  <Skeleton className="h-[320px] lg:col-span-2 rounded-xl" />
+                  <Skeleton className="h-[320px] rounded-xl" />
+                </div>
+                <Skeleton className="h-[260px] w-full rounded-xl" />
+              </div>
+            ) : (
+              <PerformanceCharts stats={stats} performance={performance} />
+            )}
+
+            <ActivePositionsSection claims={claims} isLoading={isLoading} />
+
+            <ClaimStatusSection claims={claims} isLoading={isLoading} />
+
+            <PredictionHistoryTable claims={claims} isLoading={isLoading} />
+          </>
         )}
       </div>
-    </div>
+    </main>
   );
 }
