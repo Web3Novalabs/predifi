@@ -141,6 +141,29 @@ fn max_u64_end_time_rejected_with_invalid_timestamp() {
     assert_no_partial_state(&env, &h);
 }
 
+/// A `u64::MAX` start timestamp can never be a valid pool window and is
+/// rejected with `InvalidTimestamp`.
+#[test]
+fn max_u64_start_time_rejected_with_invalid_timestamp() {
+    let env = test_env();
+    let h = setup(&env);
+
+    let mut cfg = config(&env);
+    cfg.start_time = u64::MAX;
+
+    let result = h.client.try_create_pool(
+        &h.creator,
+        &(env.ledger().timestamp() + 1_000),
+        &h.token_address,
+        &2u32,
+        &symbol_short!("Crypto"),
+        &cfg,
+    );
+
+    assert_eq!(result.unwrap_err().unwrap(), PredifiError::InvalidTimestamp);
+    assert_no_partial_state(&env, &h);
+}
+
 /// `end_time == now + MAX_POOL_DURATION` is the largest accepted value.
 #[test]
 fn exact_max_pool_duration_boundary_is_accepted() {
@@ -176,17 +199,17 @@ fn one_second_beyond_max_pool_duration_is_rejected() {
 
 // ── 2. description boundaries ───────────────────────────────────────────────
 
-/// An empty description is accepted — only the *upper* bound (256 bytes) is
-/// enforced by `create_pool`.
+/// An empty description is rejected with `InvalidData` and leaves no partial
+/// pool state behind.
 #[test]
-fn empty_description_is_accepted() {
+fn empty_description_is_rejected() {
     let env = test_env();
     let h = setup(&env);
 
     let mut cfg = config(&env);
     cfg.description = String::from_str(&env, "");
 
-    let pool_id = h.client.create_pool(
+    let result = h.client.try_create_pool(
         &h.creator,
         &(env.ledger().timestamp() + 1_000),
         &h.token_address,
@@ -195,7 +218,8 @@ fn empty_description_is_accepted() {
         &cfg,
     );
 
-    assert_eq!(h.client.get_pool(&pool_id).description.len(), 0);
+    assert_eq!(result.unwrap_err().unwrap(), PredifiError::InvalidData);
+    assert_no_partial_state(&env, &h);
 }
 
 /// A description of exactly 256 bytes is the accepted upper boundary.
