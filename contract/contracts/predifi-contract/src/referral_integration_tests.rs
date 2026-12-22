@@ -466,3 +466,179 @@ fn test_referral_end_to_end_two_winners_same_referrer_with_fee() {
     // Referrer accumulates cuts from both: 4 + 6 = 10.
     assert_eq!(token.balance(&referrer), 10);
 }
+
+// ── Issue #2168: referrer updates and configurable referral rate ────────────
+
+/// Contract initialised with a 2% protocol fee and one whitelisted token.
+/// Returns (client, token, token admin client, token address, admin, operator, creator).
+fn setup_with_fee(
+    env: &Env,
+) -> (
+    crate::PredifiContractClient<'_>,
+    token::Client<'_>,
+    token::StellarAssetClient<'_>,
+    Address,
+    Address,
+    Address,
+    Address,
+) {
+    let ac_id = env.register(crate::test::dummy_access_control::DummyAccessControl, ());
+    let ac_client = crate::test::dummy_access_control::DummyAccessControlClient::new(env, &ac_id);
+    let contract_id = env.register(crate::PredifiContract, ());
+    let client = crate::PredifiContractClient::new(env, &contract_id);
+
+    let token_address = env
+        .register_stellar_asset_contract_v2(Address::generate(env))
+        .address();
+    let token = token::Client::new(env, &token_address);
+    let token_admin_client = token::StellarAssetClient::new(env, &token_address);
+
+    let treasury = Address::generate(env);
+    let operator = Address::generate(env);
+    let admin = Address::generate(env);
+    let creator = Address::generate(env);
+    ac_client.grant_role(&operator, &crate::test::ROLE_OPERATOR);
+    ac_client.grant_role(&admin, &ROLE_ADMIN);
+
+    client.init(&ac_id, &treasury, &200u32, &0u64, &3600u64, &0u32);
+    client.add_token_to_whitelist(&admin, &token_address);
+
+    (
+        client,
+        token,
+        token_admin_client,
+        token_address,
+        admin,
+        operator,
+        creator,
+    )
+}
+
+/// Changing the referrer after a prediction was placed moves the referral cut
+/// to the new referrer on claim; volume already recorded stays with the old one.
+#[test]
+fn test_update_referrer_after_prediction_redirects_cut_to_new_referrer() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|li| li.timestamp = 1_000);
+
+    let (client, token, token_admin_client, token_address, admin, operator, creator) =
+        setup_with_fee(&env);
+    client.set_referral_cut_bps(&admin, &5000u32);
+
+    let user = Address::generate(&env);
+    let first_referrer = Address::generate(&env);
+    let second_referrer = Address::generate(&env);
+    token_admin_client.mint(&user, &1_000);
+
+    let pool_id = make_pool(&env, &client, &creator, &token_address, 5_000);
+    client.place_prediction(
+        &user,
+        &pool_id,
+        &1_000,
+        &0,
+        &Some(first_referrer.clone()),
+        &None,
+    );
+    client.update_referrer(&user, &pool_id, &Some(second_referrer.clone()));
+
+    assert_eq!(client.get_referred_volume(&first_referrer, &pool_id), 1_000);
+    assert_eq!(client.get_referred_volume(&second_referrer, &pool_id), 0);
+
+    env.ledger().with_mut(|li| li.timestamp = 5_001);
+    client.resolve_pool(&operator, &pool_id, &0u32);
+
+    // Fee = 2% of 1000 = 20; referral cut = 50% of 20 = 10, paid to the current referrer.
+    assert_eq!(client.claim_winnings(&user, &pool_id), 980);
+    assert_eq!(token.balance(&user), 980);
+    assert_eq!(token.balance(&second_referrer), 10);
+    assert_eq!(token.balance(&first_referrer), 0);
+    // The other half of the fee stays in the contract for the treasury.
+    assert_eq!(token.balance(&client.address), 10);
+}
+
+/// Removing the referrer (`None`) before the claim means no referral cut is
+/// paid for that user, while other users in the pool keep theirs.
+#[test]
+fn test_removed_referrer_gets_no_cut_while_other_referrals_still_pay() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|li| li.timestamp = 1_000);
+
+    let (client, token, token_admin_client, token_address, admin, operator, creator) =
+        setup_with_fee(&env);
+    client.set_referral_cut_bps(&admin, &5000u32);
+
+    let user_a = Address::generate(&env);
+    let user_b = Address::generate(&env);
+    let removed_referrer = Address::generate(&env);
+    let kept_referrer = Address::generate(&env);
+    token_admin_client.mint(&user_a, &600);
+    token_admin_client.mint(&user_b, &400);
+
+    let pool_id = make_pool(&env, &client, &creator, &token_address, 5_000);
+    client.place_prediction(
+        &user_a,
+        &pool_id,
+        &600,
+        &0,
+        &Some(removed_referrer.clone()),
+        &None,
+    );
+    client.place_prediction(
+        &user_b,
+        &pool_id,
+        &400,
+        &0,
+        &Some(kept_referrer.clone()),
+        &None,
+    );
+    client.update_referrer(&user_a, &pool_id, &None);
+
+    env.ledger().with_mut(|li| li.timestamp = 5_001);
+    client.resolve_pool(&operator, &pool_id, &0u32);
+
+    // Fee = 2% of 1000 = 20, payout pool 980 split 60/40.
+    // user_b's fee share = 400/1000 * 20 = 8; referral cut = 50% of 8 = 4.
+    assert_eq!(client.claim_winnings(&user_a, &pool_id), 588);
+    assert_eq!(client.claim_winnings(&user_b, &pool_id), 392);
+    assert_eq!(token.balance(&removed_referrer), 0);
+    assert_eq!(token.balance(&kept_referrer), 4);
+    // Fee 20 minus the single 4 paid to a referrer.
+    assert_eq!(token.balance(&client.address), 16);
+}
+
+/// The referral cut is `protocol fee * referral rate`, so it follows the rate
+/// the admin configures, including a rate of zero.
+#[test]
+fn test_referral_cut_follows_configured_referral_rate() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|li| li.timestamp = 1_000);
+
+    let (client, token, token_admin_client, token_address, admin, operator, creator) =
+        setup_with_fee(&env);
+
+    let referrer = Address::generate(&env);
+    let user = Address::generate(&env);
+    token_admin_client.mint(&user, &1_500);
+
+    // 20% of the fee: fee = 2% of 1000 = 20, cut = 4.
+    client.set_referral_rate(&admin, &2_000u32);
+    let pool_a = make_pool(&env, &client, &creator, &token_address, 5_000);
+    client.place_prediction(&user, &pool_a, &1_000, &0, &Some(referrer.clone()), &None);
+    env.ledger().with_mut(|li| li.timestamp = 5_001);
+    client.resolve_pool(&operator, &pool_a, &0u32);
+    assert_eq!(client.claim_winnings(&user, &pool_a), 980);
+    assert_eq!(token.balance(&referrer), 4);
+
+    // Rate 0 disables referral payouts: fee = 2% of 500 = 10, cut = 0.
+    client.set_referral_rate(&admin, &0u32);
+    let pool_b = make_pool(&env, &client, &creator, &token_address, 20_000);
+    client.place_prediction(&user, &pool_b, &500, &0, &Some(referrer.clone()), &None);
+    assert_eq!(client.get_referred_volume(&referrer, &pool_b), 500);
+    env.ledger().with_mut(|li| li.timestamp = 20_001);
+    client.resolve_pool(&operator, &pool_b, &0u32);
+    assert_eq!(client.claim_winnings(&user, &pool_b), 490);
+    assert_eq!(token.balance(&referrer), 4);
+}

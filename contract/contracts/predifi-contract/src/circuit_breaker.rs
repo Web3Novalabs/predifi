@@ -241,10 +241,27 @@ impl PredifiContract {
     /// Returns `Ok(true)` when an anomaly threshold is breached (or the circuit
     /// breaker is already active), and `Ok(false)` when activity is within limits.
     ///
+    /// Callable by any Admin (role 0) or Operator (role 1). Without this check
+    /// any account could report an arbitrary `amount` and trip the breaker,
+    /// pausing the whole protocol.
+    ///
     /// # Errors
+    /// - `Unauthorized` if `caller` lacks Admin or Operator privileges.
     /// - `InvalidAmount` if `amount < 0`.
     /// - `ArithmeticError` if adding `amount` overflows `i128`.
-    pub fn check_anomaly_threshold(env: Env, amount: i128) -> Result<bool, PredifiError> {
+    pub fn check_anomaly_threshold(
+        env: Env,
+        caller: Address,
+        amount: i128,
+    ) -> Result<bool, PredifiError> {
+        caller.require_auth();
+
+        let is_privileged = Self::require_role(&env, &caller, 0).is_ok()
+            || Self::require_role(&env, &caller, 1).is_ok();
+        if !is_privileged {
+            return Err(PredifiError::Unauthorized);
+        }
+
         if amount < 0 {
             return Err(PredifiError::InvalidAmount);
         }
