@@ -23,4 +23,4 @@ pyth-sdk = { workspace = true }
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
 proptest    = { workspace = true }
-ed25519-dalek = "2"
+ed25519-dalek = "3"
