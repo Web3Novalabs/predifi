@@ -9,6 +9,7 @@ pub mod admin_users;
 pub mod auth_challenge;
 pub mod cache_warmer;
 pub mod calendar_sync;
+pub mod chat_moderation;
 pub mod config;
 pub mod constants;
 pub mod db;

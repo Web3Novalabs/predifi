@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::sync::Arc;
 
+pub mod chat_moderation;
 pub mod v1;
 
 /// Standardized error envelope returned by all route handlers.

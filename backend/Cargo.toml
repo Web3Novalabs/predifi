@@ -59,6 +59,7 @@ utoipa = { version = "5.4.0", features = ["axum_extras", "chrono"] }
 redis = { version = "0.25", features = ["tokio-comp", "connection-manager"] }
 sysinfo = "0.37"
 uuid = { version = "1", features = ["v4", "serde"] }
+regex = "1.10"
 jsonwebtoken = "9"
 governor = "0.8"
 tower_governor = "0.4"
